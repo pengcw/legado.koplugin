@@ -3,6 +3,7 @@ local util = require("util")
 local time = require("ui/time")
 local Event = require("ui/event")
 local UIManager = require("ui/uimanager")
+local NetworkMgr = require("ui/network/manager")
 local DocSettings = require("docsettings")
 local MessageBox = require("Legado/MessageBox")
 local Backend = require("Legado/Backend")
@@ -14,9 +15,80 @@ local BookEntry = require("Legado/BookEntry")
 
 local Handlers = {}
 
+local network_paused_channels = {}
+
+local function get_doc_kind(ui)
+    local file = ui and ui.document and ui.document.file
+    if not file then return nil end
+    if ui._legado_doc_file == file and ui._legado_doc_kind ~= nil then
+        return ui._legado_doc_kind
+    end
+    local kind
+    if Env.is_legado_chapter_cache(file) then
+        kind = "chapter"
+    elseif Env.is_legado_skeleton_book(file, ui) then
+        kind = "skeleton"
+    else
+        kind = false
+    end
+    if kind or (ui.doc_settings and ui.doc_settings.data) then
+        ui._legado_doc_file = file
+        ui._legado_doc_kind = kind
+    end
+    return kind
+end
+
+local function is_auto_pausable_channel(name)
+    return type(name) == "string" and (
+        name:match("^PreloadBulk_")
+        or name:match("^Preload_")
+        or name:match("^cbz_")
+    ) ~= nil
+end
+
+local function pause_bg_channels(reason)
+    local TaskQueue = package.loaded["Legado.task.v2"] or package.loaded["Legado.task.v2.init"]
+    if not TaskQueue or type(TaskQueue.getEngineStatus) ~= "function" then return end
+    local paused_now = 0
+    for ch_name, status in pairs(TaskQueue.getEngineStatus()) do
+        if is_auto_pausable_channel(ch_name) and not status.is_paused
+                and ((status.active_workers or 0) > 0 or (status.queued_tasks or 0) > 0) then
+            TaskQueue.channel(ch_name):pause(reason)
+            network_paused_channels[ch_name] = true
+            paused_now = paused_now + 1
+        end
+    end
+    if paused_now > 0 then
+        logger.info("Legado: auto-paused", paused_now, "background channel(s) on", tostring(reason))
+        Backend:notifyFooterTaskStatus()
+    end
+end
+
+local function resume_bg_channels(reason)
+    if next(network_paused_channels) == nil then return end
+    local TaskQueue = package.loaded["Legado.task.v2"] or package.loaded["Legado.task.v2.init"]
+    if not TaskQueue or type(TaskQueue.getEngineStatus) ~= "function" then
+        network_paused_channels = {}
+        return
+    end
+    local existing = TaskQueue.getEngineStatus()
+    local resumed_now = 0
+    for ch_name in pairs(network_paused_channels) do
+        network_paused_channels[ch_name] = nil
+        if existing[ch_name] and existing[ch_name].is_paused then
+            TaskQueue.channel(ch_name):resume()
+            resumed_now = resumed_now + 1
+        end
+    end
+    if resumed_now > 0 then
+        logger.info("Legado: auto-resumed", resumed_now, "background channel(s) on", tostring(reason))
+        Backend:notifyFooterTaskStatus()
+    end
+end
+
 local function return_to_filemanager(ui)
     local file = ui.document.file
-    if Env.is_legado_chapter_cache(nil, ui) then
+    if get_doc_kind(ui) == "chapter" then
         ui:setLastDirForFileBrowser(Env.getFullBookCacheOutputDir(Backend:getSettings()))
         file = nil
     end
@@ -27,13 +99,12 @@ end
 
 function Handlers:readerEventRules(parent_ref)
     if not parent_ref.ui or parent_ref.ui.name ~= "ReaderUI" then return end
-    local reader_document = parent_ref.ui.document
     local function matches(ui)
-        return Env.is_legado_chapter_cache(nil, ui)
+        return get_doc_kind(ui) == "chapter"
     end
     local function legadoReader(ui)
-        return Env.is_legado_chapter_cache(nil, ui)
-            or Env.is_legado_skeleton_book(nil, ui)
+        local kind = get_doc_kind(ui)
+        return kind == "chapter" or kind == "skeleton"
     end
     local function boundary(ui, direction)
         local library_obj = require("Legado/LibraryView"):getInstance()
@@ -81,7 +152,7 @@ function Handlers:readerEventRules(parent_ref)
         },
         onPageUpdate = {
             mode = "after",
-            matches = function(ui) return Env.is_legado_skeleton_book(nil, ui) end,
+            matches = function(ui) return get_doc_kind(ui) == "skeleton" end,
             run = function(ui, event)
                 ui._legado_last_virtual_toc_idx = require("Legado.Skeleton.Book"):onPageUpdate(
                     ui, event.args[1], ui._legado_last_virtual_toc_idx)
@@ -90,21 +161,51 @@ function Handlers:readerEventRules(parent_ref)
         onReaderReady = {
             mode = "after",
             matches = function() return true end,
-            run = function(_, event)
+            run = function(ui, event)
                 parent_ref:applyReaderReady(event.args[1])
+                local kind = get_doc_kind(ui)
+                if kind == false then
+                    ui._legado_event_bypass = true
+                    return
+                end
+                if kind and ui.view and ui.view.footer
+                        and ui.view.footer.addAdditionalFooterContent
+                        and not ui._legado_footer_status_fn then
+                    ui._legado_footer_status_fn = function()
+                        if Patcher.is_enabled == false then return nil end
+                        if Backend:getSettings().show_footer_task_status ~= true then return nil end
+                        local ch = PlgState:readingChapter()
+                        local book = PlgState:currentSelectedBook()
+                        local book_id = (ch and ch.book_cache_id) or (book and book.cache_id)
+                        if not book_id then return nil end
+                        return require("Legado.task.QueueStatus").formatBookFooterStatus(book_id)
+                    end
+                    ui.view.footer:addAdditionalFooterContent(ui._legado_footer_status_fn)
+                    if ui.view.footer.maybeUpdateFooter then
+                        ui.view.footer:maybeUpdateFooter()
+                    end
+                end
             end,
         },
         onCloseDocument = {
             mode = "before",
             matches = legadoReader,
             run = function(ui)
+                local doc = ui.document
+                if ui._legado_footer_status_fn and ui.view and ui.view.footer
+                        and ui.view.footer.removeAdditionalFooterContent then
+                    ui.view.footer:removeAdditionalFooterContent(ui._legado_footer_status_fn)
+                    ui._legado_footer_status_fn = nil
+                end
                 local refresh = package.loaded["Legado.Skeleton.Refresh"]
-                if refresh then refresh:cancelForDocument(reader_document) end
+                if refresh and doc then refresh:cancelForDocument(doc) end
                 ui._legado_last_virtual_toc_idx = nil
+                ui._legado_doc_kind = nil
+                ui._legado_doc_file = nil
                 PlgState:entrySource(nil)
                 PlgState:readerUiVisible(false)
-                if not ui._ref_legado_wrapped and reader_document then
-                    require("readhistory"):removeItemByPath(reader_document.file)
+                if not ui._ref_legado_wrapped and doc and doc.file then
+                    require("readhistory"):removeItemByPath(doc.file)
                 end
             end,
         },
@@ -207,29 +308,66 @@ function Handlers:register(parent_ref)
         local bookinfo = Backend:getBookInfoCache(book_cache_id)
         if not (H.is_tbl(bookinfo) and H.is_num(bookinfo.durChapterIndex)) then
             MessageBox:error('书籍不存在于当前激活书架或已被删除')
-            return
+            return true
         end
 
         library_obj:showBookTocDialog(bookinfo)
         return true
     end
 
+    function parent_ref:onShowLegadoDiscovery()
+        if not Backend:canUseBookDiscovery() then
+            MessageBox:notice("当前模式不支持")
+            return true
+        end
+        require("Legado/LibraryView"):getInstance():openSearchBooksDialog()
+        return true
+    end
+
     function parent_ref:onShowLegadoSearch()
+        if not Backend:canUseBookDiscovery() then
+            MessageBox:notice("当前模式不支持")
+            return true
+        end
         local def_search_input
-        if self.ui and self.ui.doc_settings and self.ui.doc_settings.data.doc_props then
-            local doc_props = self.ui.doc_settings.data.doc_props
+        local doc_props = self.ui and self.ui.doc_settings
+            and type(self.ui.doc_settings.data) == "table" and self.ui.doc_settings.data.doc_props
+        if doc_props then
             def_search_input = doc_props.authors or doc_props.title
         end
 
-        require("Legado/BookSourceResults"):searchBookDialog(function()
+        require("Legado/SearchExplore").open(function()
             if self.library_view then self.library_view:fetchAndShow() end
-        end, def_search_input)
+        end, { open_search = true, search_input = def_search_input })
 
         return true
     end
 
+    function parent_ref:onShowLegadoQueueStatus()
+        local in_reader = (self.ui and self.ui.document ~= nil)
+        require("Legado.task.QueueStatus"):show({ half_width = in_reader })
+        return true
+    end
+
     function parent_ref:onSuspend()
+        pause_bg_channels("suspend")
+        Backend:shutdownLocalWorker("suspend")
         Backend:closeDbManager()
+    end
+
+    function parent_ref:onNetworkDisconnected()
+        pause_bg_channels("network_disconnected")
+    end
+
+    function parent_ref:onNetworkConnected()
+        resume_bg_channels("network_connected")
+    end
+
+    function parent_ref:onResume()
+        if next(network_paused_channels) == nil then return end
+        if NetworkMgr and NetworkMgr:isConnected() then
+            resume_bg_channels("resume_online")
+        end
     end
 
     function parent_ref:onScreenResize(_)
@@ -264,13 +402,30 @@ function Handlers:register(parent_ref)
         end
         local settings = Backend:getSettings()
         local fallback = kind == "epub" and settings and settings.chapter_mode == false and open_regular_file or nil
-        local entry, entry_err = BookEntry.resolve(file, false, kind, entry_settings)
+        local store = require("Legado.Skeleton.BookStore")
+        local entry, entry_err = BookEntry.resolve(file, kind == "epub", kind, entry_settings)
         if not entry then
             PlgState._entry_path = nil
             PlgState:entrySource(nil)
             if fallback then return fallback(file) end
             return MessageBox:error(kind == "epub" and "无法识别骨架 EPUB 入口" or entry_err)
         end
+        if kind == "epub" then
+            local active, unavailable = store:location(entry.book_cache_id)
+            if unavailable then
+                MessageBox:confirm("原骨架位置不可用：" .. unavailable .. "\n改用此位置？\n" .. file, function(confirmed)
+                    if not confirmed then return end
+                    local path, err = store:relocateEpub(entry.book_cache_id, file)
+                    if not path then return MessageBox:error(err) end
+                    self:openFile(path)
+                end)
+                return true
+            end
+            if active and active ~= file then file, entry_settings = active, nil end
+            entry = BookEntry.resolve(file, false, kind, entry_settings)
+            if not entry then return MessageBox:error("无法恢复骨架 EPUB 入口") end
+        end
+        local previous = file
         local repair_error
         file, repair_error = BookEntry.repair(entry)
         if repair_error then MessageBox:notice(repair_error) end
@@ -278,7 +433,14 @@ function Handlers:register(parent_ref)
         PlgState:entrySource("filemanager")
         local ok, err = pcall(function()
             if entry.kind == "epub" then
-                require("Legado.Skeleton.BookStore"):location(entry.book_cache_id, file)
+                if previous ~= file then
+                    local path, reason = store:relocateEpub(entry.book_cache_id, file)
+                    if not path then return MessageBox:error(reason) end
+                else
+                    store:location(entry.book_cache_id, file)
+                end
+            else
+                store:htmlPaths(entry.book_cache_id, file)
             end
             self:_loadBookFromManager(file, fallback, entry.book_cache_id)
         end)
@@ -297,19 +459,36 @@ function Handlers:register(parent_ref)
             help_text = "连接 Legado 书库",
             sub_item_table = {
                 {
-                    text = "书架",
+                    text = "打开书架",
                     callback = function()
                         self:openLibraryView()
                     end,
                 }, {
-                    text = "设置",
+                    text = "搜索发现",
+                    callback = function()
+                        require("Legado/SearchExplore").open(function()
+                            if self.library_view then self.library_view:fetchAndShow() end
+                        end)
+                    end,
+                }, {
+                    text = "插件设置",
                     sub_item_table_func = function()
                         return require("Legado/SettingsMenu").getItems()
                     end,
                 }, {
-                    text = "缓存管理",
+                    text = "本地解析",
+                    enabled_func = function()
+                        local engine_status = require("Legado/LocalExtension").status(true)
+                        return engine_status.any_file and engine_status.usable
+                    end,
                     sub_item_table_func = function()
-                        local items = {
+                        local item = require("Legado/SettingsMenu").getLocalExtensionItem()
+                        return item and item.sub_item_table or {}
+                    end,
+                }, {
+                    text = "缓存维护",
+                    sub_item_table_func = function()
+                        return {
                             {
                                 text = "书籍缓存",
                                 callback = function()
@@ -319,6 +498,7 @@ function Handlers:register(parent_ref)
                             {
                                 text = "刷新书籍样式",
                                 keep_menu_open = true,
+                                separator = true,
                                 callback = function()
                                     local ok, err = require("Legado/EpubHelper").refreshStyles()
                                     if not ok then
@@ -329,49 +509,126 @@ function Handlers:register(parent_ref)
                                 end,
                             },
                             {
-                                text = "清空缓存与记录",
+                                text = "任务队列",
                                 keep_menu_open = true,
                                 callback = function()
-                                    require("Legado/BookCacheMgr"):confirmClearAll()
+                                    self:onShowLegadoQueueStatus()
+                                end,
+                            },
+                            {
+                                text = "压缩数据库",
+                                keep_menu_open = true,
+                                callback = function()
+                                    local FS = require("Legado.Helper.FS")
+                                    local TaskProg = require("Legado.task.Progress")
+                                    local old_size = Backend:getDBFileSize()
+                                    local formatted_old = FS.formatFileSize(old_size)
+                                    MessageBox:confirm(
+                                        string.format("当前数据库大小为：%s\n\n是否确认压缩数据库？", formatted_old),
+                                        function(result)
+                                            if result then
+                                                Backend:shutdownLocalWorker("vacuum")
+                                                TaskProg.loading("压缩中...", function()
+                                                    return Backend:vacuumDatabase()
+                                                end, function(state, response)
+                                                    if state == true then
+                                                        Backend:HandleResponse(response, function(data)
+                                                            local old_str = FS.formatFileSize(data.old_size)
+                                                            local new_str = FS.formatFileSize(data.new_size)
+                                                            MessageBox:info(string.format("数据库压缩完成！\n压缩前: %s\n压缩后: %s", old_str, new_str))
+                                                        end, function(err_msg)
+                                                            MessageBox:error("压缩失败：", tostring(err_msg))
+                                                        end)
+                                                    end
+                                                end)
+                                            end
+                                        end
+                                    )
+                                end,
+                            },
+                            {
+                                text = "清除服务认证",
+                                keep_menu_open = true,
+                                callback = function()
+                                    if Backend:clearAuthState() then
+                                        MessageBox:success("当前服务端的登录状态已清除！")
+                                    else
+                                        MessageBox:notice("当前服务端无需清理登录 Token")
+                                    end
                                 end,
                             },
                         }
-                        return items
                     end,
-                }, {
-                    text = "检查更新",
-                    keep_menu_open = true,
-                    callback = function()
-                        UIManager:nextTick(function()
-                            Backend:checkOta(true)
-                        end)
-                    end
                 }, {
                     text = "关于",
                     keep_menu_open = true,
                     callback = function()
-                        local legado_update = require("Legado/Update")
-                        local curren_version = legado_update:getCurrentVersion() or ""
+                        local ok_ver, ver = pcall(function()
+                            return require("Legado/Update"):getCurrentVersion()
+                        end)
+                        local version_str = (ok_ver and type(ver) == "string" and ver ~= "") and ("v" .. ver) or "未知"
+                        local ok_ext, ext = pcall(function()
+                            return require("Legado/LocalExtension").status(true)
+                        end)
+                        local ext_str = (ok_ext and ext and ext.usable and ext.version)
+                            and ("v" .. tostring(ext.version))
+                            or "未安装"
                         local Icons = require("Legado.res.icons")
                         local ffiUtil = require("ffi/util")
                         local about_txt = [[
--- 清风不识字，何故乱翻书 --
+「清风不识字，何故乱翻书」
 
-简介：
-一个在 KOReader 中阅读 Legado 书库的插件，适配阅读 3.0，支持手机 APP、reader3、轻阅读后端。初衷是 Kindle 的浏览器体验不佳，目的是部分替代受限设备的浏览器，实现流畅的网文阅读，提升老设备体验。
+版本：%4   ·   本地扩展：%5
+项目：github.com/pengcw/legado.koplugin
 
-操作：
-列表支持下拉或 Home 键刷新，右键列表菜单 / Menu 键左上角菜单，阅读界面下拉菜单有返回选项，书架和目录可绑定手势使用。
+全功能 Legado 插件，让云端书籍像本地书一样融入 KOReader，
+专注提升老墨水屏与受限设备的网文阅读体验。
 
-章节页面图标说明:
-%1 可下载  %2 已阅读  %3 书签
+使用说明
+· 服务端：支持安卓阅读、Reader3 与轻阅读（QRead）同步书架和书源。
+· 本地模式：无需服务端，本机即可独立完成书源解析、搜索发现与阅读。
+· 离线阅读：支持分章/整本缓存与后台预载，已缓存内容可断网阅读。
 
-帮助改进：
-请到 Github：pengcw/legado.koplugin 反馈 issues
+章节图标
+%1 可下载    %2 已阅读    %3 书签
 
-版本: ver_%4]]
-                        about_txt = ffiUtil.template(about_txt, Icons.FA_DOWNLOAD, Icons.FA_CHECK_CIRCLE, Icons.FA_THUMB_TACK, curren_version)
-                        MessageBox:custom({ text = about_txt, alignment = "left" })
+注：本插件仅为阅读工具，不提供任何书籍内容与书源。]]
+                        about_txt = ffiUtil.template(
+                            about_txt,
+                            Icons.FA_DOWNLOAD,
+                            Icons.FA_CHECK_CIRCLE,
+                            Icons.FA_THUMB_TACK,
+                            version_str,
+                            ext_str
+                        )
+                        local TextViewer = require("ui/widget/textviewer")
+                        local viewer
+                        viewer = TextViewer:new{
+                            title = "关于插件",
+                            text = about_txt,
+                            justified = false,
+                            add_default_buttons = false,
+                            buttons_table = {
+                                {
+                                    {
+                                        text = "检查更新",
+                                        callback = function()
+                                            UIManager:close(viewer)
+                                            UIManager:nextTick(function()
+                                                Backend:checkOta(true)
+                                            end)
+                                        end,
+                                    },
+                                    {
+                                        text = "关闭",
+                                        callback = function()
+                                            UIManager:close(viewer)
+                                        end,
+                                    },
+                                },
+                            },
+                        }
+                        UIManager:show(viewer)
                     end,
                 },
             },
@@ -381,7 +638,8 @@ function Handlers:register(parent_ref)
     if parent_ref.ui and parent_ref.ui.name == "ReaderUI" then
 
         function parent_ref:initializeFromReaderUI(document, menu_items)
-            if not (document and menu_items and parent_ref:isCachePath(document.file)) then
+            if not (document and menu_items) then return end
+            if not (get_doc_kind(self.ui) or parent_ref:isCachePath(document.file)) then
                 return
             end
             menu_items.book_status = nil
@@ -414,11 +672,7 @@ function Handlers:register(parent_ref)
                         keep_menu_open = true,
                         checked_func = function()
                             local b_id = library_obj:getReadingBookId() or book_cache_id
-                            if b_id then
-                                local extras_settings = Backend:getBookExtras(b_id)
-                                return H.is_tbl(extras_settings.data) and extras_settings.data.stream_image_view ~= false
-                            end
-                            return false
+                            return b_id ~= nil and Backend:bookStreamImageView(b_id)
                         end,
                         callback = function()
                             MessageBox:info("不缓存在线获取内容\n <长按切换选项>")
@@ -426,15 +680,14 @@ function Handlers:register(parent_ref)
                         hold_callback = function(menu_def)
                             local b_id = library_obj:getReadingBookId() or book_cache_id
                             if not b_id then return end
-                            local extras_settings = Backend:getBookExtras(b_id)
                             local ChapterListing = require("Legado/ChapterListing")
-                            ChapterListing.switchStreamMode(extras_settings, function()
+                            ChapterListing.switchStreamMode(b_id, function()
                                 if menu_def and menu_def.updateItems then menu_def:updateItems() end
                                 local reading_chapter = PlgState:readingChapter()
                                 if reading_chapter then
                                     library_obj:loadAndRenderChapter(reading_chapter)
                                 end
-                            end, b_id)
+                            end)
                         end,
                     })
                 end
@@ -455,7 +708,7 @@ function Handlers:register(parent_ref)
                     end,
                 })
 
-                if Backend:supportsProviderMethod("saveBookProgress") then
+                if Backend:canSyncProgress() then
                     table.insert(sub_items, {
                         text = "自动上传进度",
                         keep_menu_open = true,
@@ -581,13 +834,15 @@ function Handlers:register(parent_ref)
 
         function parent_ref:onSaveSettings()
             if not (self.ui and self.ui.doc_settings) then return end
+            local kind = get_doc_kind(self.ui)
+            if kind == false then return end
             local filepath = self.ui.document and self.ui.document.file or self.ui.doc_settings:readSetting("doc_path")
 
-            if Env.is_legado_chapter_cache(filepath) then
+            if kind == "chapter" or (kind == nil and Env.is_legado_chapter_cache(filepath)) then
                 local directory = util.splitFilePathName(filepath)
-                if not parent_ref:isCachePath(directory) then return end
+                if not directory or directory == "" then return end
 
-                if self.ui.doc_settings and type(self.ui.doc_settings.data) == 'table' then
+                if type(self.ui.doc_settings.data) == 'table' then
                     local persisted_settings_keys = require("Legado.res.metadata")
                     local library_obj = require("Legado/LibraryView"):getInstance()
                     local shared_meta_data = library_obj:getSharedMetaData(directory)
@@ -631,7 +886,8 @@ function Handlers:register(parent_ref)
                         end
                     end
                 end
-            elseif parent_ref:isSkeletonEpub(nil, self.ui) and self.ui.doc_settings then
+            elseif (kind == "skeleton" or (kind == nil and parent_ref:isSkeletonEpub(filepath, self.ui)))
+                    and type(self.ui.doc_settings.data) == "table" then
                 self.ui.doc_settings.data.provider = "legado"
             end
         end
@@ -639,34 +895,27 @@ function Handlers:register(parent_ref)
         function parent_ref:applyReaderReady(doc_settings)
             if not (doc_settings and doc_settings.data and self.ui and self.view) then return end
 
-            if not (Env.is_legado_chapter_cache(nil, self.ui)
-                    or Env.is_legado_skeleton_book(nil, self.ui)) then
+            local kind = get_doc_kind(self.ui)
+            if not kind then
                 PlgState._entry_path = nil
                 PlgState:readerUiVisible(false)
                 PlgState:readingMode(nil)
                 PlgState:clearReadingRoute()
                 return
-            elseif self.ui.link and self.ui.document then
-                local is_epub = (self.ui.document.file and self.ui.document.file:match("%.epub$") ~= nil)
-                PlgState:readingMode(is_epub and "full_book" or "chapter_mode")
-                Patcher.readui_runtime(self.ui)
-                PlgState:readerUiVisible(true)
             end
+            PlgState:readingMode(kind == "skeleton" and "full_book" or "chapter_mode")
+            Patcher.readui_runtime(self.ui)
+            PlgState:readerUiVisible(true)
         end
 
-        function parent_ref:registerReaderUiHookWithPriority(_)
-            local WidgetContainer = require("ui/widget/container/widgetcontainer")
-            self.eventListener = WidgetContainer:new({})
-            self.eventListener.onCloseWidget = function()
-                if parent_ref:isCachePath(nil, self.ui) then
-                    PlgState:readerUiVisible(false)
-                end
+        function parent_ref:onCloseWidget()
+            if PlgState:readerUiVisible() == true and get_doc_kind(self.ui) then
+                PlgState:readerUiVisible(false)
             end
-
-            table.insert(self.ui, 2, self.eventListener)
         end
 
         function parent_ref:afterReaderReady(ui_ref)
+            Patcher.finishHistory(ui_ref)
             local after_open = PlgState:afterReadUiOpenCallback()
             local is_chapter_open = after_open and not PlgState:isFullBookMode()
             if after_open then
@@ -674,9 +923,10 @@ function Handlers:register(parent_ref)
                 if not is_chapter_open then return end
             end
 
-            if not is_chapter_open and not Env.is_legado_chapter_cache(nil, ui_ref) then return end
+            local kind = get_doc_kind(ui_ref)
+            if not is_chapter_open and kind ~= "chapter" then return end
 
-            if Env.is_legado_skeleton_book(nil, ui_ref) then return end
+            if kind == "skeleton" then return end
             local library_obj = require("Legado/LibraryView"):getInstance()
             if library_obj then
                 local reading_chapter = PlgState:readingChapter()
@@ -689,7 +939,7 @@ function Handlers:register(parent_ref)
         end
 
         parent_ref.ui:registerPostInitCallback(function()
-            parent_ref:registerReaderUiHookWithPriority(parent_ref.ui)
+            Patcher.beginHistory(parent_ref.ui)
         end)
         if H.is_func(parent_ref.ui.registerPostReaderReadyCallback) then
             parent_ref.ui:registerPostReaderReadyCallback(function()

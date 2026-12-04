@@ -9,7 +9,7 @@ local time = require("ui/time")
 local bit = require("bit")
 
 local UIManager = require("ui/uimanager")
-local TaskQueue = require("Legado.task.Queue")
+local function getTaskQueue() return require("Legado.task.v2") end
 local H = require("Legado/Helper")
 local Env = require("Legado.Helper.Env")
 local FS = require("Legado.Helper.FS")
@@ -476,17 +476,42 @@ function M:toggleEnhancedMode(enable)
     return true
 end
 
-function M:syncLocalModeData(shelf_id)
+function M:syncLocalModeData(shelf_id, ctx)
     shelf_id = shelf_id or self:getCurrentBookShelfId() or "default"
     local engine_ok, engine_err = LocalExtension.available()
     if not engine_ok then
         return false, engine_err, false
     end
 
-    local source_response = self:getBookSourcesList()
     local supports_rules = self:supportsProviderMethod("getReplaceRules")
-    local rule_response, rule_err
-    if supports_rules then rule_response, rule_err = self:getReplaceRules() end
+    local source_response, rule_response, rule_err
+    if supports_rules and H.is_tbl(ctx) and H.is_func(ctx.async) and H.is_func(ctx.all) then
+        local gettime = require("socket").gettime
+        local t_all = gettime()
+        local fetched = ctx.all({
+            sources = ctx.async(function()
+                local t0 = gettime()
+                local resp = self:getBookSourcesList()
+                return { resp = resp, ms = (gettime() - t0) * 1000 }
+            end),
+            rules = ctx.async(function()
+                local t0 = gettime()
+                local resp, err = self:getReplaceRules()
+                return { resp = resp, err = err, ms = (gettime() - t0) * 1000 }
+            end),
+        })
+        Probe.eventf("Source", "ctx.all并发拉取", shelf_id,
+            "sources=%.0fms rules=%.0fms wall=%.0fms",
+            fetched.sources and fetched.sources.ms or 0,
+            fetched.rules and fetched.rules.ms or 0,
+            (gettime() - t_all) * 1000)
+        source_response = fetched.sources and fetched.sources.resp or nil
+        rule_response = fetched.rules and fetched.rules.resp or nil
+        rule_err = fetched.rules and fetched.rules.err or nil
+    else
+        source_response = self:getBookSourcesList()
+        if supports_rules then rule_response, rule_err = self:getReplaceRules() end
+    end
     local sources = extract_list(source_response)
     if type(sources) ~= "table" or (#sources == 0 and next(sources) == nil) then
         return true, (source_response and source_response.message) or "未知错误", false
@@ -526,7 +551,15 @@ function M:applyLocalModeState(enable)
     return true
 end
 
+function M:shutdownLocalWorker(reason)
+    local worker = package.loaded["Legado.task.LocalWorkerSession"]
+    if worker and type(worker.shutdown) == "function" then
+        pcall(worker.shutdown, reason)
+    end
+end
+
 function M:toggleLocalMode(enable)
+    self:shutdownLocalWorker("mode_changed")
     if enable then
         local shelf_id = self:getCurrentBookShelfId() or "default"
         local ok, err, synced = self:syncLocalModeData(shelf_id)
@@ -547,14 +580,30 @@ function M:toggleLocalMode(enable)
     return self:applyLocalModeState(false)
 end
 
-function M:loadApiProvider()
+local function newCloudProvider(self, settings)
     local client
-    local opts = { settings = self:getSettings() }
+    local opts = { settings = settings }
+    if tonumber(settings.server_type) == 2 then
+        client = require("Legado.spore.reader3")
+    elseif tonumber(settings.server_type) == 3 then
+        client = require("Legado.spore.qread")
+        opts.source_summary_loader = function()
+            local response = self:getBookSourcesListCached()
+            return extract_list(response), response and response.message
+        end
+    else
+        client = require("Legado.spore.android_app")
+    end
+    return client:new(opts)
+end
+
+function M:loadApiProvider()
+    local settings = self:getSettings()
     if self:_isLocal() then
         local local_client = LocalExtension.createProvider({
             db = self.dbManager,
             shelf_id = self:getCurrentBookShelfId() or "default",
-            settings = opts.settings,
+            settings = settings,
         })
         if local_client then
             self.apiClient = local_client
@@ -569,18 +618,7 @@ function M:loadApiProvider()
         PlgState:isLocalMode(nil, false)
     end
 
-    if self:_isReader3() then
-        client = require("Legado.spore.reader3")
-    elseif self:_isQingread() then
-        client = require("Legado.spore.qread")
-        opts.source_summary_loader = function()
-            local response = self:getBookSourcesListCached()
-            return extract_list(response), response and response.message
-        end
-    else
-        client = require("Legado.spore.android_app")
-    end
-    self.apiClient = client:new(opts)
+    self.apiClient = newCloudProvider(self, settings)
 end
 
 local preload_callbacks = {}
@@ -663,7 +701,22 @@ local function make_preload_host(backend)
         hide_chapter_loading = function(chapter, error_msg)
             if preload_callbacks.hide_chapter_loading then return preload_callbacks.hide_chapter_loading(chapter, error_msg) end
         end,
+        notify_footer_status = function(book_cache_id)
+            return backend:notifyFooterTaskStatus(book_cache_id)
+        end,
     }
+end
+
+function M:notifyFooterTaskStatus(book_id)
+    if not PlgState:readerUiVisible() then return end
+    if self:getSettings().show_footer_task_status ~= true then return end
+    if book_id ~= nil then
+        local ch = PlgState:readingChapter()
+        local book = PlgState:currentSelectedBook()
+        local cur_id = (ch and ch.book_cache_id) or (book and book.cache_id)
+        if tostring(cur_id or "") ~= tostring(book_id) then return end
+    end
+    UIManager:broadcastEvent(require("ui/event"):new("RefreshAdditionalContent"))
 end
 
 function M:_newPreloadReadAhead(callbacks)
@@ -672,6 +725,7 @@ function M:_newPreloadReadAhead(callbacks)
 end
 
 function M:initialize(callbacks)
+    self:shutdownLocalWorker("reinit")
     if callbacks then preload_callbacks = callbacks end
     local BookInfoDB = require("Legado/BookInfoDB")
     self.dbManager = BookInfoDB:new({
@@ -708,7 +762,7 @@ function M:initialize(callbacks)
     end
     require("Legado/EpubHelper").prepareCacheResources()
     pcall(function() TaskLock.cleanAll(self.dbManager) end)
-    require("Legado.spore.local.js_cache_cleaner").start()
+    require("Legado.resource_cache.cleaner").start()
     self:loadApiProvider()
 end
 
@@ -969,28 +1023,38 @@ function M:getBookSourcesList(callback)
     return response
 end
 
+local function read_book_source_snapshot(db, shelf_id)
+    if not (H.is_str(shelf_id) and shelf_id ~= "" and db) then return end
+    local summary_reader = db.getEnabledBookSourceSummaries
+    local has_summary = type(summary_reader) == "function"
+    local reader = has_summary and summary_reader or db.getEnabledBookSources
+    if type(reader) ~= "function" then return end
+    local ok, sources = pcall(reader, db, shelf_id)
+    if not ok then
+        logger.warn("read_book_source_snapshot: local read failed:", tostring(sources))
+    elseif H.is_tbl(sources) then
+        return summarize_book_sources(sources, has_summary)
+    end
+end
+
+function M:getBookSourcesSnapshot()
+    local cached = read_book_source_snapshot(self.dbManager, self:getCurrentBookShelfId())
+    if (not cached or #cached == 0) and self:_isLocal() then
+        local sources = extract_list(self:getBookSourcesList())
+        if sources then return wrap_response(summarize_book_sources(sources, true)) end
+    end
+    return wrap_response(cached or {})
+end
+
 function M:getBookSourcesListCached(callback)
     local shelf_id = self:getCurrentBookShelfId()
     local db = self.dbManager
     local local_mode = self:_isLocal()
-    local summary_reader = db and db.getEnabledBookSourceSummaries
-    local has_summary = type(summary_reader) == "function"
-    local cached, last_success
-    if H.is_str(shelf_id) and shelf_id ~= ""
-            and db and (has_summary or type(db.getEnabledBookSources) == "function") then
-        local local_ok, local_sources = pcall(function()
-            if has_summary then return summary_reader(db, shelf_id) end
-            return db:getEnabledBookSources(shelf_id)
-        end)
-        if local_ok and H.is_tbl(local_sources) then
-            cached = summarize_book_sources(local_sources, has_summary)
-            if not local_mode and type(db.getBookSourcesSyncTime) == "function" then
-                local time_ok, value = pcall(db.getBookSourcesSyncTime, db, shelf_id)
-                last_success = time_ok and (tonumber(value) or 0) or 0
-            end
-        elseif not local_ok then
-            logger.warn("getBookSourcesListCached: local read failed:", tostring(local_sources))
-        end
+    local cached = read_book_source_snapshot(db, shelf_id)
+    local last_success
+    if cached and not local_mode and type(db.getBookSourcesSyncTime) == "function" then
+        local time_ok, value = pcall(db.getBookSourcesSyncTime, db, shelf_id)
+        last_success = time_ok and (tonumber(value) or 0) or 0
     end
 
     local fresh = last_success and last_success > 0
@@ -1212,13 +1276,13 @@ function M:updateReplaceRules(shelf_id, skip_reload)
     return tonumber(count) or 0
 end
 
-function M:BookSourcesAndRulesAsync(force)
+function M:BookSourcesAndRulesAsync(force, allow_without_extension)
     if self:_isLocal() then
         if force == true then return false, "本地模式不支持同步远端书源和替换规则" end
         return false
     end
     local engine_ok = LocalExtension.available()
-    if not engine_ok and force ~= true then
+    if not engine_ok and force ~= true and allow_without_extension ~= true then
         logger.dbg("BookSourcesAndRulesAsync: local extension not available, skip automatic sync")
         return false
     end
@@ -1229,7 +1293,7 @@ function M:BookSourcesAndRulesAsync(force)
         return false, "书架标识无效"
     end
 
-    local channel = TaskQueue:getChannel("BookSourcesAndRules")
+    local channel = getTaskQueue().channel("BookSourcesAndRules", { max_workers = 1 })
     if channel:hasTasks() then
         logger.dbg("BookSourcesAndRulesAsync: task already running")
         return false, "书源正在同步"
@@ -1268,11 +1332,52 @@ function M:BookSourcesAndRulesAsync(force)
     end)
 
     self:closeDbManager()
-    channel:pushTask(function(target_shelf_id, sync_rules)
+    local target_shelf_id = shelf_id
+    local sync_rules = engine_ok == true
+    local sync_task = channel:submit(function(ctx)
         local errors = {}
-        local source_ok, source_count, source_err = pcall(function()
-            return self:updateBookSources(target_shelf_id, true)
-        end)
+        local function run_sources()
+            local ok, count, err = pcall(function()
+                return self:updateBookSources(target_shelf_id, true)
+            end)
+            return { ok = ok, count = count, err = err }
+        end
+        local function run_rules()
+            local ok, count, err = pcall(function()
+                return self:updateReplaceRules(target_shelf_id, true)
+            end)
+            return { ok = ok, count = count, err = err }
+        end
+
+        local source_res, rule_res
+        if sync_rules and H.is_tbl(ctx) and H.is_func(ctx.async) and H.is_func(ctx.all) then
+            local gettime = require("socket").gettime
+            local t_all = gettime()
+            local fetched = ctx.all({
+                sources = ctx.async(function()
+                    local t0 = gettime()
+                    local r = run_sources()
+                    r.ms = (gettime() - t0) * 1000
+                    return r
+                end),
+                rules = ctx.async(function()
+                    local t0 = gettime()
+                    local r = run_rules()
+                    r.ms = (gettime() - t0) * 1000
+                    return r
+                end),
+            })
+            source_res = fetched.sources or { ok = false, count = "书源同步任务异常" }
+            rule_res = fetched.rules or { ok = false, count = "替换规则同步任务异常" }
+            Probe.eventf("Source", "ctx.all并发同步", target_shelf_id,
+                "sources=%.0fms rules=%.0fms wall=%.0fms",
+                source_res.ms or 0, rule_res.ms or 0, (gettime() - t_all) * 1000)
+        else
+            source_res = run_sources()
+            if sync_rules then rule_res = run_rules() end
+        end
+
+        local source_ok, source_count, source_err = source_res.ok, source_res.count, source_res.err
         if not source_ok then
             logger.err("BookSourcesAndRulesAsync: book sources sync failed:", tostring(source_count))
         elseif not source_count then
@@ -1280,9 +1385,7 @@ function M:BookSourcesAndRulesAsync(force)
         end
 
         if sync_rules then
-            local rule_ok, rule_count, rule_err = pcall(function()
-                return self:updateReplaceRules(target_shelf_id, true)
-            end)
+            local rule_ok, rule_count, rule_err = rule_res.ok, rule_res.count, rule_res.err
             if not rule_ok then
                 logger.err("BookSourcesAndRulesAsync: replace rules sync failed:", tostring(rule_count))
             elseif not rule_count then
@@ -1296,9 +1399,13 @@ function M:BookSourcesAndRulesAsync(force)
         if not source_ok or source_count == nil then
             errors[#errors + 1] = "书源: " .. tostring(source_ok and source_err or source_count)
         end
-        if #errors > 0 then return false, table.concat(errors, "; ") end
+        if #errors > 0 then error(table.concat(errors, "; "), 0) end
         return true
-    end, function(ok, err)
+    end, {
+        engine = "process",
+        timeout = 120,
+    })
+    sync_task:on("done", function(ok, err)
         if ok then
             Probe.done("Source", "书源后台更新", probe_target, t_sync_start, "200 OK")
             if self:_isLocal() then
@@ -1308,10 +1415,7 @@ function M:BookSourcesAndRulesAsync(force)
             Probe.fail("Source", "书源后台更新", probe_target, t_sync_start, tostring(err))
             logger.err("BookSourcesAndRulesAsync: process failed:", tostring(err))
         end
-    end, {
-        args = { shelf_id, engine_ok == true },
-        timeout = 120,
-    })
+    end)
     return true
 end
 
@@ -1439,12 +1543,18 @@ function M:_pDownloadChapter(chapter, download_opts)
     if is_empty then
         local err_msg = "源站返回正文内容为空"
         Probe.fail("Chapter", "章节内容为空", format_chapter_desc(chapter), t_dl_start, err_msg)
+        if chapter.isVip == true then
+            local hint = chapter.isPay == true and "此章为 VIP 章节，请检查登录状态"
+                or "此章可能需要付费或登录后阅读"
+            err_msg = err_msg .. "。" .. hint
+        end
         error(err_msg)
     end
 
     local filePath = Env.getChapterCacheFilePath(book_cache_id, chapters_index, chapter.name)
     local opts = {
         content_normalized = self:_isLocal(),
+        show_book_reviews = self.settings_data.data.show_book_reviews ~= false,
         getPorxyPicUrls = function(url, txt) return self:getPorxyPicUrls(url, txt) end,
         getProxyEpubUrl = function(url, line) return self:getProxyEpubUrl(url, line) end,
         getProxyImageUrl = function(url, src) return self:getProxyImageUrl(url, src) end,
@@ -1460,6 +1570,7 @@ function M:_pDownloadChapter(chapter, download_opts)
                 max_workers = max_threads,
                 comic_info = { name = chapter.title or chapter.name or "" },
                 chapter_desc = format_chapter_desc(chapter),
+                on_progress = download_opts and download_opts.on_progress,
             })
             result.chapter.cacheFilePath = cbz_path
             return result.chapter
@@ -1467,6 +1578,21 @@ function M:_pDownloadChapter(chapter, download_opts)
             Probe.done("Chapter", "漫画图片解析完成", format_chapter_desc(chapter), t_dl_start, "CBZ_PENDING", string.format("(%d P)", #(result.img_sources or {})))
             return result
         end
+    end
+    if result.kind == "image" then
+        local tmp, ext, size = require("Legado.Helper.ImageUtil").stageImageDownload(result.url, result.filePath)
+        if not tmp then error(ext) end
+        local path = result.filePath .. "." .. ext
+        if util.fileExists(path) then
+            os.remove(tmp)
+            if chapter.is_pre_loading then error('存在目标任务，本次任务取消') end
+        elseif not os.rename(tmp, path) then
+            os.remove(tmp)
+            error('下载图片写入失败')
+        end
+        chapter.cacheFilePath = path
+        Probe.done("Chapter", "章节下载完成", format_chapter_desc(chapter), t_dl_start, "200 OK", Probe.format_bytes(size))
+        return chapter
     end
     if result.kind ~= "file" then
         error(string.format("未知章节解析类型: %s", tostring(result.kind)))
@@ -1688,7 +1814,7 @@ function M:getChapterImgList(chapter)
     end)
 end
 
-function M:preLoadingChapters(chapters, download_chapter_count, result_progress_callback, temp_disable_multithread)
+function M:preLoadingChapters(chapters, download_chapter_count, result_progress_callback, temp_disable_multithread, opts)
     local has_result_progress_callback = H.is_func(result_progress_callback)
 
     local return_error_handle = function(error_msg)
@@ -1744,7 +1870,16 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
     local batch_id = "preload_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
     local channel_prefix = is_read_ahead and "Preload_" or "PreloadBulk_"
     local channel_name = channel_prefix .. tostring(book_cache_id)
-    local ch = TaskQueue:createChannel(channel_name, max_threads, nil, true)
+    local ch = getTaskQueue().channel(channel_name, {
+        max_workers = max_threads,
+        start_paused = true,
+        retry = not is_read_ahead and { max = 2, delay = 2.0, backoff = 2.0 } or nil,
+    })
+    local queue_order
+    if is_read_ahead then
+        queue_order = (ch._read_ahead_order or 0) + 1
+        ch._read_ahead_order = queue_order
+    end
     local completed_count = 0
     local has_error = false
     local failed_count = 0
@@ -1763,7 +1898,7 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
 
     local is_finalizing = false
     local pending_cbz_count = 0
-    local check_completion = function(progress, err_msg, chapter)
+    local check_completion = function(progress, err_msg, chapter, is_cleared)
         if progress == false then
             Probe.fail("Preload", "预加载失败", batch_desc, t_batch_start, tostring(err_msg or "下载中断"))
             if not is_read_ahead then
@@ -1787,14 +1922,22 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
             end
         end
 
+        if not is_read_ahead and ch then
+            if is_cleared then
+                ch._batch_total = math.max(0, (ch._batch_total or 0) - 1)
+            elseif progress == false or type(progress) == "number" then
+                ch._batch_done = (ch._batch_done or 0) + 1
+            end
+        end
         if is_finalizing then return end
         UIManager:nextTick(function()
             if ch and not ch:hasTasks() and pending_cbz_count <= 0 then
                 if is_finalizing then return end
                 is_finalizing = true
                 if not is_read_ahead then
-                    TaskQueue:destroyChannel(channel_name)
+                    getTaskQueue().destroyChannel(channel_name)
                 end
+                self:notifyFooterTaskStatus(book_cache_id)
                 if has_error and not is_read_ahead then
                     local summary = string.format("缓存结束：成功%d章，失败%d章。首个错误：%s", completed_count, failed_count, tostring(first_error or "下载中断"))
                     Probe.done("Preload", "预加载批处理完成", batch_desc, t_batch_start, "PARTIAL_FAILURE", string.format("completed=%d/%d, failed=%d", completed_count + failed_count, #chapter_down_tasks, failed_count))
@@ -1817,11 +1960,14 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
             local tasks_to_drop = {}
             for i = #ch.queue, max_queue_size + 1, -1 do
                 local removed_task = table.remove(ch.queue, i)
-                if removed_task and removed_task.args and removed_task.args[1] then
-                    local removed_chapter = removed_task.args[1]
-                    removed_chapter.is_pre_loading = nil
-                    table.insert(tasks_to_drop, removed_chapter)
-                    logger.dbg('Legado.preLoadingChapters - Dropped old queued task:', removed_chapter.chapters_index)
+                if removed_task then
+                    local removed_chapter = removed_task._chapter
+                    if removed_chapter then
+                        removed_chapter.is_pre_loading = nil
+                        table.insert(tasks_to_drop, removed_chapter)
+                        logger.dbg('Legado.preLoadingChapters - Dropped old queued task:', removed_chapter.chapters_index)
+                    end
+                    pcall(removed_task.cancel, removed_task, "queue_limit")
                 end
             end
             if #tasks_to_drop > 0 then
@@ -1835,23 +1981,47 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
         self.dbManager:updateCacheFilePath(chapter_info, cache_file_path)
     end, {enable_savepoint = true})
 
-    for i = #chapter_down_tasks, 1, -1 do
+    for i = 1, #chapter_down_tasks do
         local dlChapter = chapter_down_tasks[i]
 
         if dlChapter.isDownLoaded ~= true and not self:isTaskRunning(dlChapter) then
             dlChapter.is_pre_loading = true
             table.insert(tasks_to_insert, dlChapter)
 
-            ch:pushTask(
-                function(chapter_info)
-                    return self:_pDownloadChapter(chapter_info)
-                end,
-                function(success, downloaded_chapter)
+            local dl_task = ch:submit(function()
+                return self:_pDownloadChapter(dlChapter)
+            end, {
+                engine = "process",
+                priority = 10,
+                queue_order = queue_order,
+                timeout = chapter_timeout,
+                key = string.format("bulk_chapter:%s:%s", tostring(book_cache_id), tostring(dlChapter.chapters_index)),
+            })
+            dl_task._chapter = dlChapter
+            dl_task:on("start", function()
+                if has_result_progress_callback then
+                    result_progress_callback(completed_count + failed_count, nil, nil,
+                        chapter_status("started", dlChapter))
+                end
+                dlChapter._t_probe_start = H.timestamp()
+                Probe.start("Chapter", "下载章节", format_chapter_desc(dlChapter), string.format("(book_id: %s, idx: %s)", tostring(book_cache_id), tostring(dlChapter.chapters_index)))
+                logger.dbg('TaskQueue running: chapter_title:', dlChapter.title or nil)
+            end)
+            dl_task:on("done", function(success, downloaded_chapter)
                     local current_chapter = dlChapter
                     current_chapter.is_pre_loading = nil
                     if success and H.is_tbl(downloaded_chapter) and downloaded_chapter.kind == "cbz" then
                         local pending = downloaded_chapter
                         pending_cbz_count = pending_cbz_count + 1
+                        dl_task._cbz_state = "running"
+                        local function notify_cbz_waiters(cbz_ok, cbz_res)
+                            dl_task._cbz_state = cbz_ok and "done" or "failed"
+                            dl_task._cbz_result = cbz_res
+                            local waiters = dl_task._cbz_waiters
+                            dl_task._cbz_waiters = nil
+                            if not waiters then return end
+                            for _, fn in ipairs(waiters) do pcall(fn, cbz_ok, cbz_res) end
+                        end
                         local t_cbz_start = Probe.start("Chapter", "CBZ打包", format_chapter_desc(current_chapter), string.format("(%d P图片)", #pending.img_sources))
                         local cbz_writer = require("Legado.task.QueueCbz"):new()
                         local started, start_err = cbz_writer:from_urls_async({
@@ -1867,6 +2037,7 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
                                     pcall(function() TaskLock.setLock(self.dbManager, current_chapter, false, nil, batch_id) end)
                                     logger.err("Failed to package cbz:", tostring(pending.filePath))
                                     Probe.fail("Chapter", "CBZ打包失败", format_chapter_desc(current_chapter), t_cbz_start, tostring(result and result.output or pending.filePath))
+                                    notify_cbz_waiters(false, "章节图片打包失败")
                                     return check_completion(false, string.format("章节[%s]图片打包失败: %s", tostring(current_chapter.title), tostring(result and result.output or pending.filePath)), current_chapter)
                                 end
                                 current_chapter.cacheFilePath = pending.filePath
@@ -1882,6 +2053,7 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
                                 local cbz_size = FS.getFileSize(pending.filePath)
                                 local progress_str = string.format("进度 %d/%d", completed_count, #chapter_down_tasks)
                                 Probe.done("Chapter", "CBZ完成", format_chapter_desc(current_chapter), t_cbz_start, "200 OK", Probe.format_bytes(cbz_size), progress_str)
+                                notify_cbz_waiters(true, current_chapter)
                                 check_completion(completed_count, nil, current_chapter)
                             end,
                         })
@@ -1890,6 +2062,7 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
                             pcall(function() TaskLock.setLock(self.dbManager, current_chapter, false, nil, batch_id) end)
                             logger.err("Failed to start cbz packaging:", tostring(start_err))
                             Probe.fail("Chapter", "CBZ启动失败", format_chapter_desc(current_chapter), t_cbz_start, tostring(start_err))
+                            notify_cbz_waiters(false, "章节图片打包启动失败")
                             return check_completion(false, string.format("章节[%s]图片打包启动失败: %s", tostring(current_chapter.title), tostring(start_err)), current_chapter)
                         end
                         return
@@ -1899,7 +2072,7 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
                         pcall(function() TaskLock.setLock(self.dbManager, current_chapter, false, nil, batch_id) end)
                         logger.err("Failed to download chapter:", tostring(downloaded_chapter))
                         Probe.fail("Chapter", "章节下载失败", format_chapter_desc(current_chapter), current_chapter._t_probe_start, tostring(downloaded_chapter))
-                        return check_completion(false, string.format("章节[%s]下载失败: %s", tostring(current_chapter.title), tostring(downloaded_chapter)), current_chapter)
+                        return check_completion(false, string.format("章节[%s]下载失败: %s", tostring(current_chapter.title), tostring(downloaded_chapter)), current_chapter, downloaded_chapter == "user_cleared")
                     end
 
                     local cache_file_path = downloaded_chapter.cacheFilePath
@@ -1916,28 +2089,17 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
                     local progress_str = string.format("进度 %d/%d", completed_count, #chapter_down_tasks)
                     Probe.done("Chapter", "章节下载完成", format_chapter_desc(current_chapter), current_chapter._t_probe_start, "200 OK", Probe.format_bytes(file_size), progress_str)
                     check_completion(completed_count, nil, current_chapter)
-                end,
-                {
-                    args = {dlChapter},
-                    insert_at_head = true,
-                    timeout = chapter_timeout,
-                    on_start = function()
-                        if has_result_progress_callback then
-                            result_progress_callback(completed_count + failed_count, nil, nil,
-                                chapter_status("started", dlChapter))
-                        end
-                        dlChapter._t_probe_start = H.timestamp()
-                        Probe.start("Chapter", "下载章节", format_chapter_desc(dlChapter), string.format("(book_id: %s, idx: %s)", tostring(book_cache_id), tostring(dlChapter.chapters_index)))
-                        logger.dbg('TaskQueue running: chapter_title:', dlChapter.title or nil)
-                    end
-                }
-            )
+                end)
         else
             logger.dbg('Legado.preLoadingChapters - Task already processed/locked, skip:', dlChapter.chapters_index)
         end
     end
 
     if #tasks_to_insert > 0 then
+        if not is_read_ahead and ch then
+            ch._batch_total = (ch._batch_total or 0) + #tasks_to_insert
+            ch._batch_done = ch._batch_done or 0
+        end
         local lock_ttl = math.max(3600, chapter_timeout * #tasks_to_insert)
         pcall(function() TaskLock.setLock(self.dbManager, tasks_to_insert, true, lock_ttl, batch_id) end)
     else
@@ -1948,8 +2110,15 @@ function M:preLoadingChapters(chapters, download_chapter_count, result_progress_
         end
     end
 
-    if ch then ch:resume() end
-    return true
+    if ch and not (H.is_tbl(opts) and opts.start_paused == true) then ch:resume() end
+    if #tasks_to_insert > 0 then
+        self:notifyFooterTaskStatus(book_cache_id)
+    end
+    return true, {
+        added = #tasks_to_insert,
+        skipped = math.max(0, #chapter_down_tasks - #tasks_to_insert),
+        paused = ch and ch.paused == true or false,
+    }
 end
 
 function M:analyzeCacheStatus(book_cache_id, chapter_count, bookShelfId)
@@ -2029,6 +2198,18 @@ function M:getBookShelfCache()
     return self.dbManager:getAllBooksByUI(bookShelfId)
 end
 
+function M:isBookInShelf(bookUrl)
+    if not (H.is_str(bookUrl) and bookUrl ~= "") then
+        return false
+    end
+    local bookShelfId = self:getCurrentBookShelfId()
+    if not H.is_str(bookShelfId) or not self.dbManager or not H.is_func(self.dbManager.hasBookByUrl) then
+        return false
+    end
+    local ok, exists = pcall(self.dbManager.hasBookByUrl, self.dbManager, bookShelfId, bookUrl)
+    return ok and exists == true
+end
+
 function M:autoPinToTop(bookCacheId, sortOrder)
     if 0 == sortOrder then
         return wrap_response(true)
@@ -2042,7 +2223,7 @@ function M:autoPinToTop(bookCacheId, sortOrder)
 end
 
 function M:getLastReadChapter(bookCacheId)
-    return self.dbManager:getLastReadChapter(bookCacheId)
+    return self.dbManager:getLastReadChapter(bookCacheId, self:getCurrentBookShelfId())
 end
 
 function M:getChapterLastUpdateTime(bookCacheId)
@@ -2052,6 +2233,16 @@ end
 function M:getBookExtras(book_cache_id)
     local book_cache_dir = Env.getBookCachePath(book_cache_id)
     return self:getLuaConfig(FS.joinPath(book_cache_dir, "cache.lua"))
+end
+
+function M:bookStreamImageView(book_cache_id, enabled)
+    local settings = self:getBookExtras(book_cache_id)
+    if enabled ~= nil then
+        settings:saveSetting("stream_image_view", enabled):flush()
+        PlgState:clearReadingRoute(book_cache_id)
+        return enabled
+    end
+    return settings.data.stream_image_view ~= false
 end
 
 function M:bookReaderRoute(book_cache_id, route)
@@ -2223,6 +2414,7 @@ function M:getDBFileSize()
 end
 
 function M:vacuumDatabase()
+    self:shutdownLocalWorker("vacuum")
     local old_size = self:getDBFileSize()
     local ok, err = pcall(function()
         return self.dbManager:getDB():exec("VACUUM;")
@@ -2248,7 +2440,11 @@ function M:ChangeChapterCache(chapter)
     local isDownLoaded = chapter.isDownLoaded
 
     if isDownLoaded ~= true then
-        local task_started, err = self:preLoadingChapters({chapter}, 1)
+        local task_started, err = self:preLoadingChapters({chapter}, 1, function(_, _, _, status)
+            if status and status.state == "failed" then
+                self:_show_notice(errHandler.extract_message(status.error))
+            end
+        end)
         if task_started == true then
             return wrap_response(true)
         else
@@ -2268,19 +2464,106 @@ end
 function M:refreshBookContentAsync(chapter)
     self:launchProcess(function()
         self:refreshBookContent(chapter)
-    end)
+    end, nil, nil, not self:_isLocal())
+end
+
+function M:isWebDavSyncEnabled()
+    local settings = self:getSettings()
+    return H.is_tbl(settings)
+        and settings.webdav_sync_enabled == true
+        and H.is_str(settings.webdav_server_name)
+        and settings.webdav_server_name ~= ""
+end
+
+function M:canSyncProgress()
+    return self:supportsProviderMethod("saveBookProgress") or self:isWebDavSyncEnabled()
+end
+
+function M:canPullProgress()
+    return self:supportsProviderMethod("getBookshelf") or self:isWebDavSyncEnabled()
 end
 
 function M:saveBookProgressAsync(chapter)
-    if not self:supportsProviderMethod("saveBookProgress") then return end
+    local has_provider = self:supportsProviderMethod("saveBookProgress")
+    local has_webdav = self:isWebDavSyncEnabled()
+    if not has_provider and not has_webdav then return end
 
-    self:launchProcess(function()
-            return self:saveBookProgress(chapter)
-        end, function(_, response)
-        if not (H.is_tbl(response) and response.type == 'SUCCESS') then
-            self:_show_notice("自动上传进度失败")
+    local target = (has_provider and has_webdav) and "provider+webdav"
+        or (has_provider and "provider" or "webdav")
+    local t_start = Probe.start("Progress", "auto_upload", target)
+    local sync_key = (H.is_tbl(chapter) and chapter.book_cache_id ~= nil)
+        and ("progress_sync:" .. tostring(chapter.book_cache_id)) or nil
+    local provider_done = not has_provider
+    local webdav_done = not has_webdav
+    local permanent_errors = {}
+    local TaskQueue = getTaskQueue()
+    local task = TaskQueue.run(function()
+        local retry_err
+        if not provider_done then
+            local response = self:saveBookProgress(chapter)
+            if H.is_tbl(response) and response.type == "SUCCESS" then
+                provider_done = true
+            else
+                local err_msg = H.is_tbl(response) and response.message or "自动上传进度失败"
+                if not NetworkMgr:isConnected() or isServiceUnreachable(err_msg) then
+                    retry_err = err_msg
+                else
+                    provider_done = true
+                    permanent_errors[#permanent_errors + 1] = "provider: " .. err_msg
+                    logger.err("Legado provider progress upload failed:", err_msg)
+                end
+            end
+        end
+        if not webdav_done then
+            local res = require("Legado/WebDavProgress").uploadChapter(self, chapter)
+            if H.is_tbl(res) and res.type == "SUCCESS" then
+                webdav_done = true
+            else
+                local err_msg = (H.is_tbl(res) and res.message) or "WebDAV 上传失败"
+                local code = H.is_tbl(res) and res.code or nil
+                local retryable = not NetworkMgr:isConnected()
+                    or isServiceUnreachable(err_msg)
+                    or (type(code) == "number" and (code >= 500 or code == 429))
+                if retryable then
+                    retry_err = retry_err or err_msg
+                else
+                    webdav_done = true
+                    permanent_errors[#permanent_errors + 1] = "webdav: " .. err_msg
+                    logger.err("Legado WebDAV progress upload failed:", err_msg)
+                end
+            end
+        end
+        if retry_err then
+            return false, retry_err
+        end
+        if #permanent_errors > 0 then
+            return { type = "ERROR", message = table.concat(permanent_errors, "; ") }
+        end
+        return { type = "SUCCESS" }
+    end, nil, {
+        channel = "progress_sync",
+        max_workers = 1,
+        engine = "copas",
+        key = sync_key,
+        reentrancy = "replace",
+        retry = { max = 3, delay = 1.5, backoff = 2.0 },
+    })
+    task:on("retry", function(attempt, max_retry, delay, err)
+        Probe.retry("Progress", "auto_upload",
+            string.format("%s attempt=%d/%d delay=%.1fs", target, attempt, max_retry, delay),
+            t_start, tostring(err))
+    end)
+    task:on("done", function(ok, response, state)
+        if state == TaskQueue.Task.STATE.CANCELLED then return end
+        if ok and H.is_tbl(response) and response.type == "SUCCESS" then
+            Probe.done("Progress", "auto_upload", target, t_start, "OK")
+        else
+            local err_msg = (H.is_tbl(response) and response.message) or tostring(response)
+            Probe.fail("Progress", "auto_upload", target, t_start, err_msg)
+            logger.err("Legado auto progress upload failed:", target, err_msg)
         end
     end)
+    return task
 end
 
 function M:runTaskWithRetry(taskFunc, timeoutMs, intervalMs)
@@ -2344,6 +2627,20 @@ local function is_cover_network_failure(err)
 end
 
 function M:download_cover_img(book_cache_id, cover_url, is_force)
+    if not is_force then
+        local path, name = self:get_default_cover_cache(book_cache_id)
+        if path then return path, name end
+        if H.is_str(book_cache_id) and book_cache_id ~= "" and H.is_str(cover_url) then
+            local hit = require("Legado.resource_cache.store").publicImage(cover_url, nil, {allow_download = false})
+            if hit and hit.path then
+                local ext = H.is_str(hit.filename) and hit.filename:match("%.([a-z]+)$")
+                if ext then
+                    local path, name = require("Legado.Helper.ImageUtil").copyCachedCover(book_cache_id, hit.path, ext)
+                    if path then return path, name end
+                end
+            end
+        end
+    end
     local candidates = {}
     local function push_candidate(url)
         if not (H.is_str(url) and url ~= "") then return end
@@ -2448,10 +2745,6 @@ function M:after_reader_chapter_show(chapter)
                 logger.err('updating cache ext err:', tostring(p_err))
             end
         end
-         if G_reader_settings and G_reader_settings.readSetting and
-                G_reader_settings:readSetting("lastfile") ~= cache_file_path then
-            G_reader_settings:saveSetting("lastfile", cache_file_path)
-         end
     end
     if NetworkMgr:isConnected() then
         local settings = self:getSettings()
@@ -2494,7 +2787,12 @@ function M:onChapterCached(chapter, path, bookinfo)
 end
 
 function M:downloadChapter(chapter)
-    if self:isTaskRunning(chapter) then
+    local locked, err = self:isTaskRunning(chapter)
+    if err then
+        logger.warn("downloadChapter: lock query failed:", err)
+        return wrap_response(nil, "无法检查章节下载状态，请重试")
+    end
+    if locked then
         Probe.retry("Chapter", "章节正在后台执行中", format_chapter_desc(chapter), nil, "LOCK_HELD")
         return wrap_response(nil, "此章节后台下载中, 请等待...")
     end
@@ -2518,7 +2816,7 @@ function M:getCurrentBookShelfId()
     return tostring(H.md5(current_conf_name))
 end
 
-function M:switchWebConfig(conf_name, is_active_item_changed)
+function M:switchWebConfig(conf_name, is_active_item_changed, edited_config)
     if not (H.is_str(conf_name) and conf_name ~= "") then
         return wrap_response(nil, "参数错误")
     end
@@ -2531,26 +2829,41 @@ function M:switchWebConfig(conf_name, is_active_item_changed)
         return wrap_response(nil, "已经是当前激活配置")
     end
 
-    local config = web_configs[conf_name]
-    local ok, err_msg = require("Legado.ConfigValidator").check(config.url, config.type, config.user, config.pwd)
-    if not ok then
-        return wrap_response(nil, tostring(err_msg))
-    end
-    if H.is_tbl(ok) and ok.url then
-        config.url = ok.url
-    end
-    pcall(function() self.dbManager:disableAllBookShelves() end)
-
+    settings = util.tableDeepCopy(settings)
+    local config = edited_config or settings.web_configs[conf_name]
+    local validated, err_msg = require("Legado.Helper.WebConfigValidator").check(config.url, config.type, config.user, config.pwd)
+    if not validated then return wrap_response(nil, err_msg) end
+    config.url = validated.url
+    settings.web_configs[conf_name] = config
     settings.server_address = config.url
     settings.server_type = config.type
     settings.reader3_un = config.user
     settings.reader3_pwd = config.pwd
     settings.current_conf_name = conf_name
+
+    local ok, client, err = pcall(function()
+        local candidate = newCloudProvider(self, settings)
+        local books, fetch_err = candidate:getBookshelf()
+        if not H.is_tbl(books) or #books == 0 then
+            return nil, fetch_err or "目标书架为空或数据无效，已保留当前书架"
+        end
+        for _, book in ipairs(books) do
+            if not (H.is_tbl(book) and H.is_str(book.name) and util.trim(book.name) ~= ""
+                    and H.is_str(book.bookUrl) and book.bookUrl ~= "") then
+                return nil, "目标书架数据无效，已保留当前书架"
+            end
+        end
+        self.dbManager:transaction(function()
+            assert(self.dbManager:upsertBooks(tostring(H.md5(conf_name)), books), "目标书架写入失败")
+        end)()
+        return candidate
+    end)
+    if not ok or not client then return wrap_response(nil, ok and err or client) end
     self:saveSettings(settings)
 
     self._config_revision = (self._config_revision or 0) + 1
     PlgState:isLocalMode(nil, false)
-    self:loadApiProvider()
+    self.apiClient = client
     return wrap_response(true)
 end
 
@@ -2577,6 +2890,8 @@ function M:deleteWebConfig(conf_name)
     return wrap_response(true)
 end
 
+M.DUPLICATE_CONFIG_NAME = "名称已存在，请换一个"
+
 function M:saveWebConfig(conf_name, web_config)
     if not (H.is_tbl(web_config) and conf_name ~= "") then
         logger.err("saveWebConfig [Error] Invalid parameters")
@@ -2594,11 +2909,15 @@ function M:saveWebConfig(conf_name, web_config)
     if is_new then
         conf_name = web_config.edit_name
     end
-    if not (H.is_str(conf_name) and conf_name ~= "") then
-        return wrap_response(nil, "配置名称不可为空")
+    local validator = require("Legado.Helper.WebConfigValidator")
+    local valid_name, name_err = validator.checkName(conf_name)
+    if not valid_name then
+        return wrap_response(nil, name_err)
     end
-    if #conf_name > 80 then
-        return wrap_response(nil, "配置名称过长")
+
+    local configs = self.settings_data.data.web_configs
+    if is_new and configs and configs[conf_name] ~= nil then
+        return wrap_response(nil, self.DUPLICATE_CONFIG_NAME)
     end
 
     local url = web_config.url
@@ -2607,7 +2926,7 @@ function M:saveWebConfig(conf_name, web_config)
     local pwd = web_config.pwd
     local desc = web_config.desc
 
-    local ok, err_msg = require("Legado.ConfigValidator").check(url, server_type, user, pwd)
+    local ok, err_msg = validator.check(url, server_type, user, pwd)
     if ok then
         if H.is_tbl(ok) and ok.url then
             web_config.url = ok.url
@@ -2618,18 +2937,17 @@ function M:saveWebConfig(conf_name, web_config)
 
         local cf = self.settings_data.data.web_configs[conf_name]
         if H.is_tbl(cf) then
-            if web_config.url == cf.url and server_type == cf.type and user == cf.user and
-                pwd == cf.pwd and desc == cf.desc then
-                return wrap_response(nil, "配置没有改变")
+            if web_config.url == cf.url and server_type == cf.type and (user or "") == (cf.user or "") and
+                (pwd or "") == (cf.pwd or "") and (desc or "") == (cf.desc or "") then
+                return wrap_response({ unchanged = true })
             end
         end
 
         web_config.edit_name = nil
-        self.settings_data.data.web_configs[conf_name] = web_config
-
         if is_need_switch then
-            return self:switchWebConfig(conf_name, true)
+            return self:switchWebConfig(conf_name, true, web_config)
         else
+            self.settings_data.data.web_configs[conf_name] = web_config
             self:saveSettings()
             return wrap_response(true)
         end
@@ -2638,11 +2956,19 @@ function M:saveWebConfig(conf_name, web_config)
     end
 end
 
+function M:getDefaultShelfListPageSize(settings)
+    return settings.shelf_layout == "cover" and 8 or (G_reader_settings:readSetting("items_per_page") or 14)
+end
+
 function M:getSettings()
     if not self.settings_data then
         self.settings_data = self:getLuaConfig(Env.getUserSettingsPath())
     end
     local settings = self.settings_data.data or {}
+    local mode = settings.shelf_layout
+    if mode ~= "list" and mode ~= "cover" and mode ~= "grid" then
+        settings.shelf_layout = "list"
+    end
     if not H.is_str(settings.server_address) then
         settings.server_address = ""
     end
@@ -2656,17 +2982,18 @@ function M:saveSettings(settings)
         return wrap_response(true)
     end
 
-    if not require("Legado.ConfigValidator").settings(settings) then
+    if not require("Legado.Helper.WebConfigValidator").settings(settings) then
         return wrap_response(nil, '参数校检错误，保存失败')
     end
 
     self.settings_data.data = settings
     self.settings_data:flush()
     self.settings_data = self:getLuaConfig(Env.getUserSettingsPath())
+    self:shutdownLocalWorker("settings_changed")
     return wrap_response(true)
 end
 
-function M:launchProcess(job, callback, timeout)
+function M:launchProcess(job, callback, timeout, is_async)
     if not H.is_func(job) then
         logger.err("Legado.launchProcess - job must be a function")
         if H.is_func(callback) then
@@ -2675,50 +3002,67 @@ function M:launchProcess(job, callback, timeout)
             return false, "invalid_job_function"
         end
     end
-    if not H.is_func(callback) then
-        return TaskQueue.spawnProcess(job, nil, timeout)
-    end
-    logger.dbg("Legado.launchProcess - START")
-    TaskQueue.spawnProcess(job, function(ok, r1, r2)
-        logger.dbg("Legado.launchProcess - END")
-        local cb_ok, cb_err = pcall(callback, ok, r1, r2)
-        if not cb_ok then
-            logger.err("Legado.launchProcess - Callback error:", tostring(cb_err))
+    local action = is_async and "launchAsync" or "launchProcess"
+    local mode = is_async and "copas" or "process"
+    local t_start = Probe.start("Task", action, mode)
+    if not is_async then self:closeDbManager() end
+    local task = is_async
+        and getTaskQueue().run(job, nil, { engine = "copas", timeout = timeout })
+        or getTaskQueue().spawn(job, { timeout = timeout })
+    task:on("done", function(ok, res)
+        if ok then
+            Probe.done("Task", action, mode, t_start, "OK")
+        else
+            Probe.fail("Task", action, mode, t_start, tostring(res))
         end
-    end, timeout)
+        if H.is_func(callback) then
+            local cb_ok, cb_err = pcall(callback, ok, res)
+            if not cb_ok then logger.err("Legado.launchProcess - Callback error:", tostring(cb_err)) end
+        end
+    end)
+    return task
 end
 
-function M:backupDbWithPreCheck()
-    local temp_dir = Env.getTempDirectory()
-    local last_backup_db = FS.joinPath(temp_dir, "bookinfo.db.bak")
-    local setting_data = self:getSettings() or {}
-    local last_backup_time = tonumber(setting_data.last_backup_time) or 0
-    local has_backup = util.fileExists(last_backup_db)
-    local needs_backup = not has_backup or (os.time() - last_backup_time > 86400)
-    if not needs_backup then
+local DB_BACKUP_INTERVAL_SECONDS = 7 * 86400
+
+function M:backupDbIfDue()
+    local source = FS.joinPath(Env.getTempDirectory(), "bookinfo.db")
+    local backup = source .. ".bak"
+    local modified = lfs.attributes(backup, "modification")
+    if modified and os.time() - modified < DB_BACKUP_INTERVAL_SECONDS then return end
+    if not util.fileExists(source) then return end
+
+    local TaskQueue = getTaskQueue()
+    local key = "bookinfo_backup"
+    if TaskQueue.find(key) then return end
+
+    self:closeDbManager()
+    local task = TaskQueue.spawn(function()
+        local tmp = backup .. ".periodic.tmp"
+        os.remove(tmp)
+        local db = require("lua-ljsqlite3/init").open(source, "ro")
+        db:set_busy_timeout(5000)
+        local ok, err = pcall(function()
+            local stmt = db:prepare("VACUUM INTO ?")
+            stmt:bind1(1, tmp)
+            stmt:step()
+            stmt:close()
+        end)
+        db:close()
+        if ok then ok, err = os.rename(tmp, backup) end
+        if not ok then
+            os.remove(tmp)
+            return false, err
+        end
         return true
-    end
-
-    local bookinfo_db_path = FS.joinPath(temp_dir, "bookinfo.db")
-    if not util.fileExists(bookinfo_db_path) then
-        logger.warn("legado plugin: source database file does not exist - " .. bookinfo_db_path)
-        return false
-    end
-
-    local status, err = pcall(self.getBookShelfCache, self)
-    if not status then
-        logger.err("legado plugin: database pre-check failed - " .. tostring(err))
-        return false
-    end
-
-    if has_backup then
-        util.removeFile(last_backup_db)
-    end
-    FS.copyFileFromTo(bookinfo_db_path, last_backup_db)
-    logger.info("legado plugin: backup successful")
-    setting_data.last_backup_time = os.time()
-    self:saveSettings(setting_data)
-    return true
+    end, { key = key })
+    task:on("done", function(ok, err)
+        if ok then
+            logger.info("legado plugin: backup successful")
+        else
+            logger.warn("legado plugin: backup failed:", tostring(err))
+        end
+    end)
 end
 
 local function ensure_directory(dir)
@@ -2744,8 +3088,154 @@ function M:enforceRateLimit(last_time, limit_ms)
     end
     return false
 end
+function M:refreshAndDownloadChapter(chapter)
+    pcall(self.refreshBookContent, self, chapter)
+    return self:downloadChapter(chapter)
+end
+
+function M:getChapterImgListResult(chapter)
+    local list, err_msg = self:getChapterImgList(chapter)
+    return { list = list, err_msg = err_msg }
+end
+
+function M:fetchChapterReview(reference, extension_source, extension_url)
+    local preview, err, neighbors = require("Legado.spore.local.review_viewer").fetch(reference, extension_source, extension_url)
+    return { preview = preview, error = err, neighbors = neighbors }
+end
+
+local unpack_args = table.unpack or unpack
+
+function M:shouldUseLocalWorker(method)
+    local LocalWorker = require("Legado.task.LocalWorkerSession")
+    if not LocalWorker.isAllowedMethod(method) then return false end
+    if method == "fetchChapterReview" then return true end
+    if self:_isLocal() then return true end
+    return (method == "exploreBook" or method == "getBookSourcesExploreUrl") and self:usesLocalExplore()
+end
+
+local function default_async_key(method, args)
+    local a1 = type(args) == "table" and args[1] or nil
+    if type(a1) ~= "table" then return nil end
+    if method == "downloadChapter" or method == "refreshAndDownloadChapter" then
+        if a1.book_cache_id ~= nil and a1.chapters_index ~= nil then
+            return "chapter:" .. tostring(a1.book_cache_id) .. ":" .. tostring(a1.chapters_index)
+        end
+    elseif method == "getChapterImgListResult" then
+        if a1.book_cache_id ~= nil and a1.chapters_index ~= nil then
+            return "imglist:" .. tostring(a1.book_cache_id) .. ":" .. tostring(a1.chapters_index)
+        end
+    elseif method == "pGetChapterContent" then
+        if a1.chapterUrl or a1.url then
+            return "preview_chapter:" .. tostring(a1.origin or "") .. ":" .. tostring(a1.chapterUrl or a1.url)
+        end
+    elseif method == "refreshChaptersCache" then
+        if a1.cache_id ~= nil then
+            return "refresh_chapters:" .. tostring(a1.cache_id)
+        end
+    elseif method == "getChaptersList" then
+        if a1.bookUrl then
+            return "chapters_list:" .. tostring(a1.origin or "") .. ":" .. tostring(a1.bookUrl)
+        end
+    elseif method == "addBookToLibrary" then
+        if a1.bookUrl then
+            return "add_book:" .. tostring(a1.origin or "") .. ":" .. tostring(a1.bookUrl)
+        end
+    elseif method == "exploreBook" then
+        return "explore:" .. tostring(a1.bookSourceUrl) .. ":" .. tostring(a1.ruleFindUrl) .. ":" .. tostring(a1.page)
+    elseif method == "searchBookSingle" then
+        return "search:" .. tostring(a1.book_source_url) .. ":" .. tostring(a1.search_text)
+    end
+    return nil
+end
+
+local function resolve_async_key(spec, opts)
+    if opts and opts.key == false then return nil end
+    if opts and type(opts.key) == "string" and opts.key ~= "" then return opts.key end
+    return default_async_key(spec.method, spec.args)
+end
+
+function M:runAsyncCall(spec, on_done, opts)
+    opts = type(opts) == "table" and opts or {}
+    local method = spec.method
+    local args = spec.args
+    local n = spec.n or 0
+    local resolved_key = resolve_async_key(spec, opts)
+
+    if self:shouldUseLocalWorker(method) then
+        local call_opts = {}
+        for k, v in pairs(opts) do call_opts[k] = v end
+        call_opts.n = n
+        call_opts.key = resolved_key
+        if call_opts.req_timeout == nil then call_opts.req_timeout = opts.timeout end
+        return require("Legado.task.LocalWorkerSession").call(method, args, on_done, call_opts)
+    end
+
+    local fn = self[method]
+    local runner = function()
+        return fn(self, unpack_args(args, 1, n))
+    end
+    local submit_opts = {
+        key = resolved_key,
+        reentrancy = opts.reentrancy,
+        timeout = opts.timeout,
+    }
+    if method == "searchBookSingle" and self:_isLegadoApp() then
+        local task = getTaskQueue().spawn(runner, submit_opts)
+        if type(on_done) == "function" then
+            task:on("done", on_done)
+        end
+        return task
+    end
+    submit_opts.engine = "copas"
+    return getTaskQueue().run(runner, on_done, submit_opts)
+end
+
+local CallSpec = {}
+
+function CallSpec:run(on_done, opts)
+    return M:runAsyncCall(self, on_done, opts)
+end
+
+function CallSpec:loading(label, on_done, opts)
+    local load_opts = {}
+    if type(opts) == "table" then
+        for k, v in pairs(opts) do load_opts[k] = v end
+    end
+    if load_opts.key == nil then
+        load_opts.key = default_async_key(self.method, self.args)
+    elseif load_opts.key == false then
+        load_opts.key = nil
+    end
+    return require("Legado.task.Progress").loading(label, self, on_done, load_opts)
+end
+
+local call_spec_mt = {
+    __index = CallSpec,
+    __call = function(self)
+        local fn = self.backend[self.method]
+        return fn(self.backend, unpack_args(self.args, 1, self.n or 0))
+    end,
+}
+
+M.async = setmetatable({}, {
+    __index = function(t, method)
+        local invoker = function(_, ...)
+            return setmetatable({
+                __backend_call = true,
+                backend = M,
+                method = method,
+                args = { ... },
+                n = select("#", ...),
+            }, call_spec_mt)
+        end
+        rawset(t, method, invoker)
+        return invoker
+    end,
+})
+
 function M:onExitClean()
     self._is_exiting = true
+    self:shutdownLocalWorker("exit")
     if preload_callbacks.hide_chapter_loading then preload_callbacks.hide_chapter_loading() end
     PlgState:cancelPreload("backend_exit_clean")
     if preload_callbacks.cleanup then preload_callbacks.cleanup() end

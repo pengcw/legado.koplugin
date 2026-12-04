@@ -61,11 +61,7 @@ function BookDetails:init()
 
     if not self.bookinfo.cache_id then
         self.bookinfo.name = util.trim(self.bookinfo.name)
-        self.bookinfo.author = util.trim(self.bookinfo.author or "")
-        if self.bookinfo.author == "" then
-            self.bookinfo.author = '未知'
-        end
-        local show_book_title = ("%s (%s)"):format(self.bookinfo.name, self.bookinfo.author)
+        local show_book_title = ("%s (%s)"):format(self.bookinfo.name, self.bookinfo.author or "")
         self.bookinfo.cache_id = tostring(H.md5(show_book_title))
     end
 
@@ -89,8 +85,8 @@ function BookDetails:init()
     }
 
     if Device:hasKeys() then
-        if Device.Input and Device.Input.group and Device.Input.group.Back then
-            self.key_events.Close = { { Device.Input.group.Back } }
+        if Device.input and Device.input.group and Device.input.group.Back then
+            self.key_events.Close = { { Device.input.group.Back } }
         end
         if Device:hasFewKeys() then
             self.key_events.Close = { { "Left" } }
@@ -138,7 +134,7 @@ function BookDetails:getButtonGroup(other_elements_height)
                     if H.is_func(btn.callback) then
                         btn.callback(self.bookinfo)
                     end
-                    self:onClose()
+                    if not btn.keep_open then self:onClose() end
                 end
             })
         end
@@ -314,7 +310,10 @@ function BookDetails:getBookDetails()
     local img_width = screen_width * img_width_ratio
     local img_max_height = screen_height * Constants.COVER_MAX_HEIGHT_RATIO
 
-    local book_author_string = self.bookinfo.author or "Unknown Author"
+    local book_author_string = self.bookinfo.author
+    if not book_author_string or book_author_string == "" then
+        book_author_string = "未知作者"
+    end
     local book_metadata_group = VerticalGroup:new{
         align = "left",
         VerticalSpan:new{ width = img_max_height * Constants.METADATA_TOP_PADDING_RATIO},
@@ -415,7 +414,7 @@ function BookDetails:getBookDetails()
                     end
                 end
                 self.is_downloading = nil
-            end)
+            end, nil, true)
         else
             self.loading_text_widget:setText("资源损坏")
             UIManager:setDirty("all", "partial")

@@ -11,19 +11,61 @@ local M = {
     is_enabled = false,
 }
 
+local opening_ui
+local active_parent
+
+function M.beginHistory(ui)
+    opening_ui = ui
+    ui._legado_history_file = nil
+end
+
+function M.finishHistory(ui)
+    if opening_ui == ui then opening_ui = nil end
+    if not M.is_enabled or not ui then return end
+    local file = ui.document and ui.document.file
+    if not file then return end
+    local is_chapter = (ui._legado_doc_kind == "chapter")
+        or (ui._legado_doc_kind == nil and Env.is_legado_chapter_cache(file))
+    if is_chapter and ui._legado_history_file ~= file
+            and G_reader_settings:readSetting("lastfile") ~= file then
+        G_reader_settings:saveSetting("lastfile", file)
+    end
+end
+
+local function historyEntry(id)
+    local store = require("Legado.Skeleton.BookStore")
+    local epub = store:location(id)
+    if epub then return epub end
+    for _, path in ipairs(store:htmlPaths(id)) do
+        if require("util").fileExists(path) then
+            local entry = BookEntry.resolve(path, true)
+            if entry and entry.kind == "html" and entry.book_cache_id == id then return path end
+        end
+    end
+end
+
 local function installReviewStyle(ui)
     local styletweak = ui.styletweak
     if not styletweak or styletweak._legado_review_style_installed then return end
     local original = styletweak.getCssText
     styletweak.getCssText = function(self, ...)
+        if not M.is_enabled then return original(self, ...) end
         local css = original(self, ...)
-        if not M.is_enabled then return css end
-        local review_css, err = require("Legado/EpubHelper").getReviewCss()
-        if not review_css then
+        local epub_helper = require("Legado/EpubHelper")
+        local parts = {}
+        local review_css, err = epub_helper.getReviewCss()
+        if review_css and review_css ~= "" then
+            parts[#parts + 1] = review_css
+        elseif not review_css then
             logger.warn("Legado review stylesheet unavailable:", err)
-            return css
         end
-        return css and css ~= "" and (review_css .. "\n" .. css) or review_css
+        local backend = require("Legado/Backend")
+        if backend:getSettings().enable_dropcaps == false then
+            parts[#parts + 1] = epub_helper.getDisableDropcapsCss(true)
+        end
+        if #parts == 0 then return css end
+        if css and css ~= "" then parts[#parts + 1] = css end
+        return table.concat(parts, "\n")
     end
     styletweak._legado_review_style_installed = true
 end
@@ -45,14 +87,15 @@ M.readui_starting = function(read_ui)
     if ui.rolling then
         local orig_rolling_onReadSettings = ui.rolling.onReadSettings
         ui.rolling.onReadSettings = function(self, _config)
-            local view = self.ui and self.ui.view
+            local view = M.is_enabled and self.ui and self.ui.view
             if not view or not view.recalculate then
                 return orig_rolling_onReadSettings(self, _config)
             end
             local orig_recalculate = view.recalculate
             view.recalculate = function() return true end
-            local ret = orig_rolling_onReadSettings(self, _config)
+            local ok, ret = pcall(orig_rolling_onReadSettings, self, _config)
             view.recalculate = orig_recalculate
+            if not ok then error(ret, 0) end
             self._wrapped_gotoXPointer = function(r, target_xpointer, marker_xpointer)
                 if not target_xpointer then return false end
                 if r.xpointer == target_xpointer then
@@ -64,17 +107,18 @@ M.readui_starting = function(read_ui)
             return ret
         end
     end
-   if ui.paging then
+    if ui.paging then
         local orig_paging_onReadSettings = ui.paging.onReadSettings
         ui.paging.onReadSettings = function(self, _config)
-            local view = self.ui and self.ui.view
+            local view = M.is_enabled and self.ui and self.ui.view
             if not view or not view.recalculate then
                 return orig_paging_onReadSettings(self, _config)
             end
             local orig_recalculate = view.recalculate
             view.recalculate = function() return true end
-            local ret = orig_paging_onReadSettings(self, _config)
+            local ok, ret = pcall(orig_paging_onReadSettings, self, _config)
             view.recalculate = orig_recalculate
+            if not ok then error(ret, 0) end
             self._wrapped_gotoPage = function(p, target_page)
                 if p.current_page == target_page then
                     if p.ui and p.ui.view and p.ui.view.recalculate then p.ui.view:recalculate() end
@@ -105,9 +149,13 @@ M.readui_runtime = function(read_ui)
     if ui.link then
         local original = ui.link.onGotoLink
         ui.link.onGotoLink = function(self, link, ...)
-            if M.is_enabled and (Env.is_legado_chapter_cache(nil, self.ui)
-                    or Env.is_legado_skeleton_book(nil, self.ui)) then
-                local href = type(link) == "table" and (link.xpointer or link.uri)
+            if M.is_enabled and type(link) == "table" then
+                local kind = self.ui and self.ui._legado_doc_kind
+                local is_legado = (kind == "chapter" or kind == "skeleton")
+                    or (kind == nil and (Env.is_legado_chapter_cache(nil, self.ui)
+                        or Env.is_legado_skeleton_book(nil, self.ui)))
+                local href = link.xpointer or link.uri
+                if is_legado and (href or link.a_xpointer) then
                 local doc_settings = self.ui.doc_settings
                 local book = doc_settings and doc_settings:readSetting("book_cache_id")
                 local file = self.ui.document and self.ui.document.file
@@ -115,7 +163,7 @@ M.readui_runtime = function(read_ui)
                 local ReviewLink = require("Legado.Helper.ReviewLink")
                 local target = ReviewLink.from_href(href, {book_cache_id = book})
                 if not target and ReviewLink.EPUB_FALLBACK_ENABLED
-                        and Env.is_legado_skeleton_book(nil, self.ui) then
+                        and (kind == "skeleton" or (kind == nil and Env.is_legado_skeleton_book(nil, self.ui))) then
                     local candidate = ReviewLink.from_epub_href(href, {book_cache_id = book, chapters_index = 0})
                     if not candidate and type(link) == "table" and link.a_xpointer
                             and self.ui.document and self.ui.document.getHTMLFromXPointer then
@@ -157,9 +205,16 @@ M.readui_runtime = function(read_ui)
                     self.ui:handleEvent(Event:new("LegadoReview", target))
                     return true
                 end
+                end
             end
             return original(self, link, ...)
         end
+    end
+
+    local is_chapter_doc = (ui._legado_doc_kind == "chapter")
+        or (ui._legado_doc_kind == nil and Env.is_legado_chapter_cache(nil, ui))
+    if not is_chapter_doc then
+        return true
     end
 
     local function atPageStart(document, page)
@@ -173,7 +228,7 @@ M.readui_runtime = function(read_ui)
     if ui.rolling then
         local original = ui.rolling.onGotoViewRel
         ui.rolling.onGotoViewRel = function(self, diff, ...)
-            if M.is_enabled and diff < 0 and Env.is_legado_chapter_cache(nil, self.ui) then
+            if M.is_enabled and type(diff) == "number" and diff < 0 then
                 local mode = self.view.view_mode
                 if (mode == "page" or (mode == "scroll" and self.current_pos == 0))
                         and atPageStart(self.ui.document, self.current_page) then
@@ -188,8 +243,7 @@ M.readui_runtime = function(read_ui)
     if ui.paging then
         local original = ui.paging.onGotoViewRel
         ui.paging.onGotoViewRel = function(self, diff, no_page_turn, ...)
-            if M.is_enabled and diff < 0 and no_page_turn ~= true
-                    and Env.is_legado_chapter_cache(nil, self.ui) then
+            if M.is_enabled and type(diff) == "number" and diff < 0 and no_page_turn ~= true then
                 local scroll = self.view.page_scroll
                 local ready = not scroll or (self.view.page_states and self.view.page_states[1])
                 if ready and atPageStart(self.ui.document, self:getTopPage())
@@ -232,21 +286,26 @@ local function installReaderEventGate(ui, rules)
     ui._legado_event_gate = true
     local original = ui.handleEvent
     ui.handleEvent = function(self, event)
-        local rule = rules[event.handler]
-        if not M.is_enabled or not rule then return original(self, event) end
+        if not M.is_enabled or not event or self._legado_event_bypass then
+            return original(self, event)
+        end
+        local handler = event.handler
+        local rule = rules[handler]
+        if not rule then return original(self, event) end
         local ok_match, matched = pcall(rule.matches, self, event)
         if not ok_match then
-            logger.err("Legado event gate match failed:", event.handler, matched)
+            logger.err("Legado event gate match failed:", handler, matched)
+            return original(self, event)
         end
-        if not ok_match or not matched then return original(self, event) end
+        if not matched then return original(self, event) end
         local result
         if rule.mode == "after" then
             result = original(self, event)
         end
         local ok, err = pcall(rule.run, self, event)
         if not ok then
-            logger.err("Legado event gate failed:", event.handler, err)
-            error(err, 0)
+            logger.err("Legado event gate failed:", handler, err)
+            if rule.mode == "exclusive" then return original(self, event) end
         end
         if rule.mode == "after" then return result end
         if rule.mode == "before" then return original(self, event) end
@@ -264,15 +323,18 @@ M.install = function(parent_ref, rules)
     if not parent_ref then return end
 
     M.is_enabled = true
+    active_parent = parent_ref
     installReaderEventGate(parent_ref.ui, rules)
 
     if ReaderUI._legado_wrapped == nil then
         local orig_ReaderUI_showReader = ReaderUI.showReader
         ReaderUI._legado_wrapped = orig_ReaderUI_showReader
         ReaderUI.showReader = function(self, file, provider, seamless, is_provider_forced, after_open_callback)
-            if M.is_enabled then
+            if M.is_enabled and type(file) == "string" then
                 local kind, settings = BookEntry.identify(file)
-                if kind and parent_ref.openFile then return parent_ref:openFile(file, kind, settings) end
+                if kind and active_parent and active_parent.openFile then
+                    return active_parent:openFile(file, kind, settings)
+                end
             end
             return orig_ReaderUI_showReader(self, file, provider, seamless, is_provider_forced, after_open_callback)
         end
@@ -283,17 +345,30 @@ M.install = function(parent_ref, rules)
 
         local orig_ReadHistory_addItem = ReadHistory.addItem
         ReadHistory.addItem = function(self, file, ts, no_flush)
-            if M.is_enabled and Env.is_legado_chapter_cache(file) then
-                return
-            end
-            return orig_ReadHistory_addItem(self, file, ts, no_flush)
+            local id = M.is_enabled and Env.chapterCacheBookId(file)
+            if not id then return orig_ReadHistory_addItem(self, file, ts, no_flush) end
+            local ui = opening_ui
+            if ts or no_flush or not ui or not ui.document or ui.document.file ~= file then return end
+            local target = historyEntry(id)
+            if not target then return end
+            local added = orig_ReadHistory_addItem(self, target, ts, no_flush)
+            if added then ui._legado_history_file = file end
+            return added
         end
 
         local orig_ReadHistory_updateLastBookTime = ReadHistory.updateLastBookTime
         ReadHistory.updateLastBookTime = function(self, no_flush)
-            if not M.is_enabled or (self.hist and self.hist[1] ~= nil) then
-                return orig_ReadHistory_updateLastBookTime(self, no_flush)
+            if M.is_enabled then
+                local ui = ReaderUI.instance
+                if ui then
+                    local file = ui.document and ui.document.file
+                    local is_chapter = (ui._legado_doc_kind == "chapter")
+                        or (ui._legado_doc_kind == nil and Env.is_legado_chapter_cache(file))
+                    if is_chapter and ui._legado_history_file ~= file then return end
+                end
+                if not (self.hist and self.hist[1] ~= nil) then return end
             end
+            return orig_ReadHistory_updateLastBookTime(self, no_flush)
         end
     end
 
@@ -312,14 +387,8 @@ end
 
 M.uninstall = function()
     M.is_enabled = false
-    if ReaderUI then ReaderUI._legado_wrapped = nil end
-    if FileManager then FileManager._legado_wrapped = nil end
-    if ReadHistory then ReadHistory._legado_wrapped = nil end
-    local ui = ReaderUI.instance or FileManager.instance
-    if ui then
-        ui._ref_legado_wrapped = nil
-        ui._ref_legado_wrapped_s = nil
-    end
+    active_parent = nil
+    opening_ui = nil
 end
 
 return M

@@ -37,9 +37,12 @@ function Legado:init()
             self.ui.menu:registerToMainMenu(self)
         end
     end
-    self:registerDocumentRegistryAuxProvider()
-    self:onDispatcherRegisterActions()
-    CreDocument:register(DocumentRegistry)
+    if not PlgState._global_registered then
+        PlgState._global_registered = true
+        self:registerDocumentRegistryAuxProvider()
+        self:onDispatcherRegisterActions()
+        CreDocument:register(DocumentRegistry)
+    end
     Patcher.install(self, EventHandlers:readerEventRules(self))
 end
 
@@ -56,6 +59,12 @@ function Legado:onDispatcherRegisterActions()
         title = _("Legado：返回目录"),
         reader = true,
     })
+    Dispatcher:registerAction("show_legado_discovery", {
+        category = "none",
+        event = "ShowLegadoDiscovery",
+        title = _("Legado：搜索与发现"),
+        general = true,
+    })
     Dispatcher:registerAction("show_legado_search", {
         category = "none",
         event = "ShowLegadoSearch",
@@ -66,6 +75,12 @@ function Legado:onDispatcherRegisterActions()
         category = "none",
         event = "RefreshLegadoChapter",
         title = _("Legado：强制刷新章节"),
+        reader = true,
+    })
+    Dispatcher:registerAction("show_legado_queue_status", {
+        category = "none",
+        event = "ShowLegadoQueueStatus",
+        title = _("Legado：后台任务"),
         reader = true,
     })
 end
@@ -111,7 +126,7 @@ end
 function Legado:openLibraryView()
     self.library_view = require("Legado/LibraryView"):fetchAndShow()
     UIManager:nextTick(function()
-        Backend:backupDbWithPreCheck()
+        Backend:backupDbIfDue()
         Backend:checkOta()
     end)
 end

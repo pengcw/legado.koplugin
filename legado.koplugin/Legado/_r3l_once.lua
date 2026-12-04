@@ -82,6 +82,12 @@ return function()
         is_changed = true
     end
 
+    if settings.show_cover ~= nil then
+        settings.shelf_layout = settings.shelf_layout or (settings.show_cover and "cover" or "list")
+        settings.show_cover = nil
+        is_changed = true
+    end
+
     if is_changed == true then
         settings_data.data = settings
         settings_data:flush()
@@ -137,5 +143,9 @@ return function()
     assert(util.fileExists(shared_css), "failed to restore shared stylesheet: " .. shared_css)
 
     upgrade_database(dbManager)
+    if type(dbManager.migrateBookSourceCredentials) == "function" then
+        local _, mig_err = dbManager:migrateBookSourceCredentials()
+        if mig_err then error("failed to migrate book source credentials: " .. mig_err) end
+    end
     return true
 end

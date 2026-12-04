@@ -34,15 +34,18 @@ local function is_skeleton_file(path)
     return type(path) == "string" and path:find(SKELETON_EPUB_EXT, 1, true) ~= nil
 end
 
-M.is_legado_chapter_cache = function(file_path, instance)
+M.chapterCacheBookId = function(file_path, instance)
     local path = get_file_path(file_path, instance)
-    if type(path) ~= "string" then return false end
+    if type(path) ~= "string" then return nil end
     local _, root_end = path:find(LEGADO_CACHE_PATH, 1, true)
     if not root_end then _, root_end = path:lower():find(LEGADO_CACHE_PATH, 1, true) end
-    if not root_end then return false end
-    local extension = path:sub(root_end + 1):match("^[^/]+%.sdr/[^/]*%-%d+%.([^/.]+)$")
-    if not extension then return false end
-    return CHAPTER_CACHE_EXTENSIONS[extension] == true or CHAPTER_CACHE_EXTENSIONS[extension:lower()] == true
+    if not root_end then return nil end
+    local id, extension = path:sub(root_end + 1):match("^([^/]+)%.sdr/[^/]*%-%d+%.([^/.]+)$")
+    if extension and CHAPTER_CACHE_EXTENSIONS[extension:lower()] then return id end
+end
+
+M.is_legado_chapter_cache = function(file_path, instance)
+    return M.chapterCacheBookId(file_path, instance) ~= nil
 end
 
 M.is_legado_skeleton_epub = function(file_path, instance)
@@ -117,7 +120,8 @@ end
 
 M.getTempDirectory = function()
     local plg_cache_dir = (PlgState.plg_name or "legado") .. '.cache'
-    local plg_cache_path = FS.joinPath(DataStorage:getDataDir(), 'cache/' .. plg_cache_dir)
+    local base_dir = (DataStorage.getFullDataDir and DataStorage:getFullDataDir()) or DataStorage:getDataDir()
+    local plg_cache_path = FS.joinPath(base_dir, 'cache/' .. plg_cache_dir)
     return FS.checkAndCreateFolder(plg_cache_path)
 end
 

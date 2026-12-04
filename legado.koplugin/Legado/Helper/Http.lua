@@ -2,8 +2,6 @@ local logger = require("logger")
 local image_meta = require("Legado.Helper.image_meta")
 local Error = require("Legado.Helper.Error")
 
-local LARGE_BLOCK_TIMEOUT = 10
-local LARGE_TOTAL_TIMEOUT = 30
 local FILE_BLOCK_TIMEOUT = 15
 local FILE_TOTAL_TIMEOUT = 60
 local DEFAULT_BLOCK_TIMEOUT = 60
@@ -49,35 +47,35 @@ local function resolve_timeouts(options, is_file)
     return block_timeout, total_timeout
 end
 
+local MIME_EXTENSIONS = {
+    ["image/jpeg"] = "jpg",
+    ["image/png"] = "png",
+    ["image/gif"] = "gif",
+    ["image/bmp"] = "bmp",
+    ["image/webp"] = "webp",
+    ["image/tiff"] = "tiff",
+    ["image/svg+xml"] = "svg",
+    ["application/xhtml+xml"] = "html",
+    ["text/html"] = "html",
+    ["text/javascript"] = "js",
+    ["application/javascript"] = "js",
+    ["text/css"] = "css",
+    ["application/opentype"] = "otf",
+    ["font/otf"] = "otf",
+    ["application/truetype"] = "ttf",
+    ["font/ttf"] = "ttf",
+    ["application/font-woff"] = "woff",
+    ["font/woff"] = "woff",
+    ["application/font-woff2"] = "woff2",
+    ["font/woff2"] = "woff2",
+    ["application/epub+zip"] = "epub",
+}
+
 local function get_extension_from_mimetype(content_type)
     if type(content_type) ~= "string" then return nil end
     local mime = content_type:match("^%s*([^;%s]+)")
     if not mime then return nil end
-    mime = mime:lower()
-    local extensions = {
-        ["image/jpeg"] = "jpg",
-        ["image/png"] = "png",
-        ["image/gif"] = "gif",
-        ["image/bmp"] = "bmp",
-        ["image/webp"] = "webp",
-        ["image/tiff"] = "tiff",
-        ["image/svg+xml"] = "svg",
-        ["application/xhtml+xml"] = "html",
-        ["text/html"] = "html",
-        ["text/javascript"] = "js",
-        ["application/javascript"] = "js",
-        ["text/css"] = "css",
-        ["application/opentype"] = "otf",
-        ["font/otf"] = "otf",
-        ["application/truetype"] = "ttf",
-        ["font/ttf"] = "ttf",
-        ["application/font-woff"] = "woff",
-        ["font/woff"] = "woff",
-        ["application/font-woff2"] = "woff2",
-        ["font/woff2"] = "woff2",
-        ["application/epub+zip"] = "epub",
-    }
-    return extensions[mime]
+    return MIME_EXTENSIONS[mime:lower()]
 end
 
 local function bounded_sink(sink, opts)
@@ -101,7 +99,6 @@ local SyncTransport = {}
 
 function SyncTransport.request(opts)
     local http = require("socket.http")
-    local socket = require("socket")
     local socketutil = require("socketutil")
     local ltn12 = require("ltn12")
 
@@ -144,13 +141,32 @@ function SyncTransport.request(opts)
 end
 
 local CopasTransport = {}
+local _copas_mod
+local _copas_http_mod
+local _ltn12_mod
 
 function CopasTransport.request(opts)
-    local copas_http = require("Legado.vendor.copas.http")
-    local socket = require("socket")
-    local ltn12 = require("ltn12")
+    if not _copas_http_mod then
+        _copas_http_mod = require("Legado.vendor.copas.http")
+    end
+    if not _ltn12_mod then
+        _ltn12_mod = require("ltn12")
+    end
+    local copas_http = _copas_http_mod
+    local ltn12 = _ltn12_mod
 
     local response_sink = opts.file_fp and ltn12.sink.file(opts.file_fp) or ltn12.sink.table(opts.sink_table)
+    if opts.total_timeout and opts.total_timeout > 0 then
+        if not _copas_mod then _copas_mod = require("Legado.vendor.copas") end
+        local total_deadline = _copas_mod.gettime() + opts.total_timeout
+        local raw_sink = response_sink
+        response_sink = function(chunk, err)
+            if chunk and _copas_mod.gettime() >= total_deadline then
+                return nil, "timeout"
+            end
+            return raw_sink(chunk, err)
+        end
+    end
 
     local request = {
         url = opts.url,
@@ -312,7 +328,7 @@ local function pGetUrlContent(options, is_create)
     local content
     if not file_fp then
         content = table.concat(sink)
-        if headers and headers["content-length"] and method ~= "HEAD" then
+        if headers and headers["content-length"] and method ~= "HEAD" and code ~= 304 then
             local content_length = tonumber(headers["content-length"])
             if content_length and #content ~= content_length then
                 close_file()

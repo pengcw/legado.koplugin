@@ -282,21 +282,100 @@ function M:cacheAllChapters(completion_callback)
             return MessageBox:success(string.format("%s 个章节已全部缓存！",chapter_count))
         end
 
-        MessageBox:confirm(string.format(
-            "书名：<<%s>>\n作者：%s\n\n总章节：%d\n已缓存：%d\n待缓存：%d\n\n是否开始缓存全书？",
+        self:_showCacheModeDialog(string.format(
+            "书名：<<%s>>\n作者：%s\n\n总章节：%d\n已缓存：%d\n待缓存：%d",
             bookinfo.name or "未命名",
             bookinfo.author or "未知作者",
             chapter_count,
             cached_count,
             uncached_count
-        ), function(result)
-            if not result then return completion_callback(false) end
+        ), response.uncached_chapters or {}, function()
             self:startCacheChapters(bookinfo, response.uncached_chapters or {}, chapter_count, nil, completion_callback)
-        end, {
-            ok_text = "开始缓存",
-            cancel_text = "取消"
-        })
+        end, function()
+            completion_callback(false)
+        end, true)
     end)
+end
+
+function M:_showCacheModeDialog(title, uncached_chapters, on_start_now, on_cancel, show_start_queue)
+    local ButtonDialog = require("ui/widget/buttondialog")
+    local NetworkMgr = require("ui/network/manager")
+    local online = not (NetworkMgr and type(NetworkMgr.isConnected) == "function") or NetworkMgr:isConnected()
+    local paused_ch, paused_count = nil, 0
+    if online and show_start_queue then
+        local TaskQueue = require("Legado.task.v2")
+        local book_id = self.bookinfo and self.bookinfo.cache_id
+        paused_ch = book_id and TaskQueue.getChannel("PreloadBulk_" .. tostring(book_id)) or nil
+        if paused_ch and paused_ch.paused then
+            local has_tasks, queued = paused_ch:hasTasks()
+            if has_tasks then paused_count = queued or 0 end
+        end
+    end
+
+    local dialog
+    local buttons = {}
+    if online then
+        buttons[#buttons + 1] = { {
+            text = "立即缓存",
+            callback = function()
+                UIManager:close(dialog)
+                if on_start_now then on_start_now() end
+            end,
+        } }
+    else
+        title = title .. "\n\n当前未联网，是否加入队列？"
+    end
+    buttons[#buttons + 1] = { {
+        text = "加入队列",
+        callback = function()
+            UIManager:close(dialog)
+            local ok_q, res_q = Backend:preLoadingChapters(
+                uncached_chapters, nil, nil,
+                self.temp_disable_multithread, { start_paused = true })
+            if ok_q then
+                local added = H.is_tbl(res_q) and (res_q.added or 0) or #uncached_chapters
+                local skipped = H.is_tbl(res_q) and (res_q.skipped or 0) or 0
+                local is_paused = not H.is_tbl(res_q) or res_q.paused == true
+                if added == 0 then
+                    MessageBox:notice("所选章节已在队列中")
+                elseif skipped > 0 then
+                    MessageBox:notice(string.format("已追加 %d 章，跳过 %d 章", added, skipped))
+                elseif is_paused then
+                    MessageBox:notice(string.format("已加入队列（%d 章，待启动）", added))
+                else
+                    MessageBox:notice(string.format("已加入队列（%d 章）", added))
+                end
+            else
+                MessageBox:error(tostring(res_q or "加入队列失败"))
+            end
+            if on_cancel then on_cancel() end
+        end,
+    } }
+    if paused_count > 0 then
+        buttons[#buttons + 1] = { {
+            text = string.format("启动队列（%d 章）", paused_count),
+            callback = function()
+                UIManager:close(dialog)
+                paused_ch:resume()
+                MessageBox:notice(string.format("已启动队列（%d 章）", paused_count))
+                if on_cancel then on_cancel() end
+            end,
+        } }
+    end
+    buttons[#buttons + 1] = { {
+        text = "取消",
+        callback = function()
+            UIManager:close(dialog)
+            if on_cancel then on_cancel() end
+        end,
+    } }
+
+    dialog = ButtonDialog:new{
+        title = title,
+        title_align = "left",
+        buttons = buttons,
+    }
+    UIManager:show(dialog)
 end
 
 function M:cacheSelectedChapters(start_chapter_index, down_chapter_count, completion_callback)
@@ -355,21 +434,16 @@ function M:cacheSelectedChapters(start_chapter_index, down_chapter_count, comple
             return MessageBox:success(string.format("选定章节已全部缓存！\n选定章节：%d", total_in_range))
         end
 
-        MessageBox:confirm(string.format(
-            "书名：<<%s>>\n起始章节：第%d章\n\n选定章节：%d\n已缓存：%d\n待缓存：%d\n\n是否开始缓存？",
+        self:_showCacheModeDialog(string.format(
+            "书名：<<%s>>\n起始章节：第%d章\n\n选定章节：%d\n已缓存：%d\n待缓存：%d",
             bookinfo.name or "未命名",
             start_index + 1,
             total_in_range,
             cached_in_range,
             #uncached_in_range
-        ), function(result)
-            if result then
-                self:startCacheChapters(nil, uncached_in_range, target_chapter_count, nil, completion_callback, true)
-            end
-        end, {
-            ok_text = "开始缓存",
-            cancel_text = "取消"
-        })
+        ), uncached_in_range, function()
+            self:startCacheChapters(nil, uncached_in_range, target_chapter_count, nil, completion_callback, true)
+        end)
     end)
 end
 
@@ -661,6 +735,7 @@ function M:_buildEpubFile(bookinfo, chapters, export_settings, only_cached, repo
         description = bookinfo.intro,
         cover_path = cover_path,
         custom_css = custom_css,
+        disable_dropcaps = Backend:getSettings().enable_dropcaps == false,
         chapters = epub_chapters,
         toc = Backend:getBookChapterPlusCache(book_cache_id, bookinfo.book_self_id),
         output_path = output_path,

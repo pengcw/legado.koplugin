@@ -11,7 +11,7 @@ local RESULT_PREFIX = "source_action_result\0"
 
 function M.run(message, runnable, callback)
     local handle, page, current_reply, spinner
-    local result, has_result, cancelled, unsupported_browser
+    local result, has_result, cancelled
     local resources = Resources.new()
     local task_span = Probe.start("Browser", "本地书源交互任务", "local_action")
     local context = Probe.child_context(nil, task_span)
@@ -34,18 +34,11 @@ function M.run(message, runnable, callback)
     router = Bridge.parent(function(frame) return handle:send(frame) end, {
         browser = function(arguments, reply)
             if arguments.action == "probe" then
-                local supported = Browser.is_supported()
-                if not supported then unsupported_browser = true end
-                reply({offlineHtml = supported})
+                reply({offlineHtml = true})
                 return
             end
             if arguments.action ~= "exchange" or type(arguments.snapshot) ~= "table" then
                 reply(nil, {kind = "protocol_error", message = "invalid browser request"})
-                return
-            end
-            if not Browser.is_supported() then
-                unsupported_browser = true
-                reply(nil, {kind = "unsupported", message = Browser.UNSUPPORTED_MESSAGE})
                 return
             end
             Probe.event("Browser", "交互页面", "SNAPSHOT_RECEIVED", context)
@@ -58,8 +51,7 @@ function M.run(message, runnable, callback)
                     reply(nil, {kind = "protocol_error", message = "invalid page revision"})
                 end
             else
-                local err
-                page, err = Browser.show(arguments.snapshot, function(event)
+                page = Browser.show(arguments.snapshot, function(event)
                     local respond = current_reply
                     current_reply = nil
                     if event.kind == "cancel" and not respond then
@@ -75,11 +67,6 @@ function M.run(message, runnable, callback)
                         respond(event)
                     end
                 end)
-                if not page then
-                    current_reply = nil
-                    Probe.event("Browser", "交互页面", "UI_UNAVAILABLE", context)
-                    reply(nil, {kind = "unsupported", message = err})
-                end
             end
             return function()
                 if current_reply == reply then
@@ -154,9 +141,7 @@ function M.run(message, runnable, callback)
             if page then page:close(); page = nil end
             close_spinner()
             if callback then
-                if unsupported_browser and not cancelled then
-                    callback(false, Browser.UNSUPPORTED_MESSAGE)
-                elseif ok and has_result and not cancelled then
+                if ok and has_result and not cancelled then
                     callback(true, result)
                 else
                     callback(false, not cancelled and (reason == "timeout"

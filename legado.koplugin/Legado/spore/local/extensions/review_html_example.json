@@ -1,0 +1,7 @@
+{
+  "bookSourceName": "HTML 书评规则示例（离线）",
+  "bookSourceUrl": "https://review-fixture.invalid/",
+  "ruleContent": {
+    "content": "@css:.review-list,.review-empty@html"
+  }
+}

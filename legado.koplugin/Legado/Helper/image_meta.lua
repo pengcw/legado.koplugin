@@ -108,7 +108,7 @@ function M.sniff_format(data)
     return nil
 end
 
-function M.parse_dimensions(data, format)
+function M.parse_dimensions(data, format, file_size)
     if type(data) ~= "string" then return nil end
 
     if format == "png" then
@@ -185,11 +185,11 @@ function M.parse_dimensions(data, format)
     elseif format == "webp" then
         if #data < 20 then return nil end
         local riff_size = read_u32_le(data, 5)
-        if not riff_size or riff_size < 4 or 8 + riff_size > #data then return nil end
+        if not riff_size or riff_size < 4 or 8 + riff_size > (file_size or #data) then return nil end
         local fourcc = string.sub(data, 13, 16)
         local chunk_size = read_u32_le(data, 17)
         if not chunk_size then return nil end
-        if 20 + chunk_size > #data then return nil end
+        if 20 + chunk_size > (file_size or #data) then return nil end
         if fourcc == "VP8 " then
             if chunk_size < 10 then return nil end
             local d = 21
@@ -265,11 +265,11 @@ function M.parse_dimensions(data, format)
     return nil
 end
 
-function M.is_valid_image(data)
+function M.is_valid_image(data, file_size)
     if type(data) ~= "string" or #data < 2 then return false end
     local format = M.sniff_format(data)
     if not format then return false end
-    local w, h = M.parse_dimensions(data, format)
+    local w, h = M.parse_dimensions(data, format, file_size)
     if not w or not h then return false end
     if w <= 0 or h <= 0 then return false end
     if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM then return false end

@@ -23,13 +23,16 @@ function Task:new(job, opts)
     opts = opts or {}
     local obj = setmetatable({}, self)
     obj.id = opts.id or new_task_id()
+    obj.key = opts.key
     obj.job = job
     obj.engine = opts.engine or "copas"
     obj.result_codec = opts.result_codec or "json"
     assert(obj.result_codec == "json" or obj.result_codec == "buffer", "invalid result_codec")
     obj.channel = opts.channel or "default"
     obj.priority = opts.priority or 0
+    obj.queue_order = opts.queue_order
     obj.timeout = opts.timeout or nil
+    obj.idle_timeout = opts.idle_timeout or nil
     local retry = opts.retry
     local retry_opts = type(retry) == "table" and retry or nil
     obj.retry = {
@@ -71,6 +74,9 @@ function Task:on(event, callback)
 end
 
 function Task:emit(event, ...)
+    if event == "progress" then
+        self.progress_ratio, self.progress_msg = ...
+    end
     local list = self.listeners[event]
     if not list then return end
     for _, fn in ipairs(list) do
@@ -248,6 +254,7 @@ local function create_task_context(task, stream, copas_mod)
     local sema_mod = copas_mod and require("Legado.vendor.copas.semaphore")
 
     function ctx.progress(ratio, msg)
+        task._last_activity = socket.gettime()
         if stream then
             stream:write(JSON.encode({ type = "__progress__", ratio = ratio, msg = msg }))
         else
@@ -367,6 +374,7 @@ local function create_task_context(task, stream, copas_mod)
         if stream and stream.receive then
             local line = stream:receive("*l", to)
             if not line then return nil end
+            task._last_activity = socket.gettime()
             local ok, data = pcall(JSON.decode, line)
             return ok and data or line
         end
@@ -410,6 +418,7 @@ local function create_task_context(task, stream, copas_mod)
             local total = #items
             local finished_count = 0
             local results = {}
+            local waiter = coroutine.running()
 
             for _ = 1, concurrency do
                 local handle = copas_mod.addthread(function()
@@ -423,6 +432,9 @@ local function create_task_context(task, stream, copas_mod)
                         results[idx] = ok and res or nil
                     end
                     finished_count = finished_count + 1
+                    if finished_count >= concurrency and waiter then
+                        copas_mod.wakeup(waiter)
+                    end
                 end)
 
                 if not stream then
@@ -433,7 +445,7 @@ local function create_task_context(task, stream, copas_mod)
             end
             while finished_count < concurrency do
                 ctx.throw_if_cancelled()
-                copas_mod.sleep(0.01)
+                copas_mod.sleep(0.1)
             end
             return results
         end
@@ -456,32 +468,137 @@ local function create_task_context(task, stream, copas_mod)
             return results
         end
 
-        function ctx.race(futures_map)
+        local function race(futures_map, options, is_cancelled)
             if type(futures_map) ~= "table" or next(futures_map) == nil then
                 return nil, "race_empty"
             end
+            local function cancel_losers(winner)
+                if options and options.interrupt_http then
+                    for key, f in pairs(futures_map) do
+                        if key ~= winner and f:try() == future_mod.PENDING then
+                            copas_mod.interruptsocket(f.coro)
+                        end
+                    end
+                    for key, f in pairs(futures_map) do
+                        if key ~= winner then f:get() end
+                    end
+                else
+                    for key, f in pairs(futures_map) do
+                        if winner == nil then
+                            pcall(f.cancel, f)
+                        elseif key ~= winner then
+                            f:cancel()
+                        end
+                    end
+                end
+            end
             local pending = 0
-            for _ in pairs(futures_map) do pending = pending + 1 end
+            local waiter = coroutine.running()
+            local race_done = false
+            for _, f in pairs(futures_map) do
+                pending = pending + 1
+                if waiter then
+                    copas_mod.addthread(function()
+                        pcall(f.get, f)
+                        if not race_done then
+                            copas_mod.wakeup(waiter)
+                        end
+                    end)
+                end
+            end
             local failures = {}
             while pending > 0 do
-                if ctx.is_cancelled() then return nil, "cancelled" end
+                if is_cancelled() then
+                    race_done = true
+                    cancel_losers()
+                    return nil, "cancelled"
+                end
                 for k, f in pairs(futures_map) do
                     local status, res = f:try()
                     if status == true then
-                        for other_k, other_f in pairs(futures_map) do
-                            if other_k ~= k then other_f:cancel() end
-                        end
+                        race_done = true
+                        cancel_losers(k)
                         return k, res
                     elseif status ~= future_mod.PENDING then
                         if failures[k] == nil then
-                            failures[k] = res
+                            failures[k] = res == nil and "任务失败" or res
                             pending = pending - 1
                         end
                     end
                 end
-                if pending > 0 then copas_mod.sleep(0.01) end
+                if pending > 0 then copas_mod.sleep(0.1) end
             end
+            race_done = true
             return nil, failures
+        end
+
+        function ctx.race(futures_map, options)
+            return race(futures_map, options, ctx.is_cancelled)
+        end
+
+        function ctx.fallback(primary, backup, options)
+            if ctx.is_cancelled() then return nil, nil, "cancelled" end
+            local waiter = coroutine.running()
+            local waiting = true
+            local function start(fn)
+                local branch = {}
+                local function is_cancelled() return branch.stopped or ctx.is_cancelled() end
+                local scope = { async = ctx.async, is_cancelled = is_cancelled }
+                function scope.race(futures, race_options)
+                    return race(futures, race_options, is_cancelled)
+                end
+                branch.future = ctx.async(function()
+                    if is_cancelled() then error("cancelled", 0) end
+                    local ok, value = pcall(fn, scope)
+                    if waiting and waiter then copas_mod.wakeup(waiter) end
+                    if not ok then error(value, 0) end
+                    return value
+                end)
+                return branch
+            end
+            local function stop(branch)
+                local future = branch.future
+                if future:try() == future_mod.PENDING then
+                    branch.stopped = true
+                    copas_mod.wakeup(future.coro)
+                    if options and options.interrupt_http then copas_mod.interruptsocket(future.coro) end
+                end
+            end
+            local function await(branch)
+                local status, value = branch.future:try()
+                while status == future_mod.PENDING and not ctx.is_cancelled() do
+                    copas_mod.sleep(0.1)
+                    status, value = branch.future:try()
+                end
+                return status, value
+            end
+
+            local main, spare = start(primary), start(backup)
+            local main_ok, value = await(main)
+            local spare_ok, alternate
+            if main_ok == true then
+                spare_ok, alternate = spare.future:try()
+            elseif not ctx.is_cancelled() then
+                spare_ok, alternate = await(spare)
+            end
+            waiting = false
+            if ctx.is_cancelled() then
+                stop(main)
+                stop(spare)
+                main.future:get()
+                spare.future:get()
+                return nil, nil, "cancelled"
+            end
+            if main_ok == true then
+                stop(spare)
+                spare.future:get()
+                if ctx.is_cancelled() then return nil, nil, "cancelled" end
+                if spare_ok == true then return value, "primary", alternate end
+                return value, "primary"
+            end
+            if spare_ok == true then return alternate, "backup" end
+            return nil, nil, { primary = value == nil and "任务失败" or value,
+                backup = alternate == nil and "任务失败" or alternate }
         end
 
         function ctx.semaphore(max, start, timeout)

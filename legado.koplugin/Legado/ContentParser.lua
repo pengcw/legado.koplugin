@@ -489,7 +489,7 @@ function M.mixed_to_html(book_cache_id, content, title, base_url, opts, actions)
     title = title or ""
     opts = type(opts) == "table" and opts or {}
     if actions == nil then
-        content, actions = ContentActions.begin(content, opts.review_context, opts.content_normalized)
+        content, actions = ContentActions.begin(content, opts.review_context, opts.content_normalized, opts.show_book_reviews)
     end
 
     local blocks = {}
@@ -527,7 +527,7 @@ function M.analyzing(chapter, content, filePath, opts)
     local chapter_title = chapter.title or ''
     content = H.is_str(content) and content or tostring(content)
     local actions
-    content, actions = ContentActions.begin(content, chapter, opts.content_normalized)
+    content, actions = ContentActions.begin(content, chapter, opts.content_normalized, opts.show_book_reviews)
 
     local first_line = string.match(content, "([^\n]*)\n?") or content
     local page_type = M.get_content_type(content, first_line)
@@ -537,11 +537,7 @@ function M.analyzing(chapter, content, filePath, opts)
         local img_sources = opts.getPorxyPicUrls(bookUrl, content)
         if H.is_tbl(img_sources) and #img_sources > 0 then
             if #img_sources == 1 then
-                local res_url = img_sources[1]
-                local data, ext = ImageUtil.download_image(res_url, { timeout = 60 })
-                if not data then error('单图下载失败') end
-                if not ext or ext == "" then ext = ImageUtil.get_url_extension(res_url) or "png" end
-                return { kind = "file", chapter = chapter, filePath = string.format("%s.%s", filePath, ext), data = data }
+                return { kind = "image", chapter = chapter, filePath = filePath, url = img_sources[1] }
             else
                 filePath = filePath .. '.cbz'
                 return { kind = "cbz", chapter = chapter, filePath = filePath, img_sources = img_sources }

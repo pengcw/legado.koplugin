@@ -4,20 +4,20 @@ local socket = require'socket'
 local sync = require'Legado.websocket.sync'
 local logger = require"logger"
 
+local DNS_CACHE_TTL = 60
 local dns_cache = {}
 local function resolve_host(host)
-    if host:match("^%d+%.%d+%.%d+%.%d+$") then return host end
-    if dns_cache[host] then return dns_cache[host] end
-    local t0 = socket.gettime()
+    if host:match("^%d+%.%d+%.%d+%.%d+$") or host:find(":", 1, true) then return host end
+    local now = socket.gettime()
+    local cached = dns_cache[host]
+    if cached and (now - cached.ts) < DNS_CACHE_TTL then return cached.ip end
+    local t0 = now
     local ok, ip = pcall(socket.dns.toip, host)
     local took = (socket.gettime() - t0) * 1000
     logger.warn(string.format("[client_copas] dns resolve %s -> %s (%.1fms)", host, tostring(ip), took))
     if ok and ip then
-        dns_cache[host] = ip
+        dns_cache[host] = { ip = ip, ts = socket.gettime() }
         return ip
-    end
-    if ok and not ip then
-        return host
     end
     return host
 end

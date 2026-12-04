@@ -90,6 +90,9 @@ function M.repair(entry)
     DocSettings.updateLocation(path, destination)
     require("readhistory"):updateItem(path, destination)
     require("readcollection"):updateItem(path, destination)
+    if kind == "html" and entry.book_cache_id then
+        require("Legado.Skeleton.BookStore"):htmlPaths(entry.book_cache_id, destination, path)
+    end
     entry.path = destination
     return destination
 end
@@ -113,6 +116,13 @@ function M.ensureHtml(book, output_dir, epub_path)
     local filename_author = type(book.author) == "string" and book.author ~= "" and book.author or "未知作者"
     local name = FS.getSafeFilename(string.format("%s-%s", book.name or "", filename_author), nil, nil, 0)
     local path = FS.joinPath(output_dir, name .. MARK .. ".html")
+    local store = require("Legado.Skeleton.BookStore")
+    for _, candidate in ipairs(store:htmlPaths(id)) do
+        if M.isEpubInDirectory(candidate, output_dir) and util.fileExists(candidate) then
+            local entry = M.resolve(candidate, true)
+            if entry and entry.book_cache_id == id then path = candidate; break end
+        end
+    end
     local epub = require("Legado/EpubHelper")
     local escape = epub.escape_xml
     local title, author = escape(book.name or ""), escape(book.author or "未知作者")
@@ -127,6 +137,7 @@ function M.ensureHtml(book, output_dir, epub_path)
         changed = true
     end
     changed = M.metadata(path, book, "html") or changed
+    store:htmlPaths(id, path)
     return path, changed
 end
 

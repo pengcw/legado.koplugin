@@ -72,6 +72,7 @@ function M:_requestWithProxies(options)
 
     local last_err
     for i, candidate in ipairs(candidates) do
+        if i > 1 and options.on_retry then options.on_retry(last_err) end
         local candidate_url = candidate.url
         options.url = candidate_url
 
@@ -111,6 +112,63 @@ function M:_requestWithProxies(options)
     return false, last_err
 end
 
+function M:_queryWithProxies(ctx, options, parse)
+    local function request_options(url)
+        local request = {}
+        for key, value in pairs(options) do request[key] = value end
+        request.url = url
+        return request
+    end
+
+    if not (ctx and ctx.race) then
+        local value
+        local request = request_options(options.url)
+        request.validate_response = function(response)
+            local err
+            value, err = parse(response)
+            return value ~= nil, err or "响应无效"
+        end
+        local ok, err, proxy = self:_requestWithProxies(request)
+        if ok then return true, value, proxy end
+        return false, err
+    end
+
+    if ctx.is_cancelled() then return false, "cancelled" end
+    local futures, has_winner = {}, false
+    local function add(prefix)
+        futures[prefix] = ctx.async(function()
+            local url = prefix .. options.url
+            local called, ok, response = Error.pcall(makeRequest, request_options(url))
+            if has_winner or ctx.is_cancelled() then error("cancelled", 0) end
+            local reason, priority
+            if called and ok then
+                local parsed, value, err, business = Error.pcall(parse, response)
+                if parsed and value ~= nil then
+                    has_winner = true
+                    return value
+                end
+                reason, priority = (parsed and err or value) or "响应无效", business and 2 or 1
+            else
+                reason, priority = Error.extract_message((called and response or ok) or "请求失败"), 0
+            end
+            Probe.retry("Update", "查询", url, nil, reason)
+            error({message = reason, priority = priority}, 0)
+        end)
+    end
+    add("")
+    for _, prefix in ipairs(GITHUB_PROXIES) do add(prefix) end
+    local prefix, result = ctx.race(futures, { interrupt_http = true })
+    if prefix ~= nil then return true, result, prefix ~= "" and prefix or nil end
+    if type(result) ~= "table" then return false, result or "请求失败" end
+
+    local best = result[""]
+    for _, proxy in ipairs(GITHUB_PROXIES) do
+        local failure = result[proxy]
+        if failure and (not best or failure.priority > best.priority) then best = failure end
+    end
+    return false, best and best.message or "请求失败"
+end
+
 function M:getMetaInfo()
     local info, _err_msg = load_script("_meta")
     local plg_path = Env.getPluginDirectory()
@@ -128,9 +186,9 @@ function M:getCurrentVersion()
     end
 end
 
-function M:checkUpdate()
+function M:checkUpdate(ctx)
     local current_version = self:getCurrentVersion()
-    local latest_release_info = self:_getLatestReleaseInfo()
+    local latest_release_info = self:_getLatestReleaseInfo(ctx)
     if not (current_version and H.is_tbl(latest_release_info) and latest_release_info.latest_version) then
         return {
             error = "获取版本信息失败, 请重试"
@@ -145,96 +203,74 @@ function M:checkUpdate()
     }
 end
 
-function M:ota(ok_callback)
-    local install_ota = function(zip_path)
-        local update_response = self:_installUpdate(zip_path)
-        if update_response == true then
-            local current_version = self:getCurrentVersion()
-            MessageBox:askForRestart(string.format("%s 已更新。请重启 KOReader 以使更改生效。", current_version))
-            if H.is_func(ok_callback) then ok_callback() end
-        else
-            local err_msg = Error.extract_message(update_response or "未知错误")
-            Probe.fail("Update", "安装插件", zip_path, nil, err_msg)
-            MessageBox:error(Error.format_failure("插件更新失败，请重试", err_msg))
-        end
-    end
-
-    TaskProg.loading({
-        text = "检查更新 ",
-        dismissable = true,
-        runnable = function()
-            return self:checkUpdate()
-        end,
-        on_cancel = function()
-            MessageBox:notice("已取消")
-        end,
-        callback = function(ok, result)
-            if ok == true and result and result.state == true then
-                MessageBox:confirm(string.format("有新版本可用: %s ,要下载并更新吗？",
-                    result.release_version), function(is_update)
-                    if is_update then
-                        TaskProg.loading("安装更新中", function()
-                            return self:_downloadUpdate(result.info)
-                        end, function(state, down_response)
-                            if state == true and down_response and down_response.path then
-                                install_ota(down_response.path)
-                            else
-                                local err_msg = Error.extract_message(
-                                    (H.is_tbl(down_response) and down_response.error) or down_response or "未知错误")
-                                Probe.fail("Update", "下载插件", result.info.download_url, nil, err_msg)
-                                MessageBox:error(Error.format_failure("下载失败，请检查网络后重试", err_msg))
-                            end
-                        end)
-                    end
-                end, {
-                    ok_text = "升级",
-                    cancel_text = "稍后"
-                })
-            elseif ok == true and H.is_tbl(result) and not result.error then
-                MessageBox:success("已是最新版本")
-            elseif result ~= "cancelled" then
-                local err_msg = Error.extract_message(
-                    (H.is_tbl(result) and result.error) or result or "未知错误")
-                Probe.fail("Update", "检查插件更新", RELEASE_API, nil, err_msg)
-                MessageBox:error(Error.format_failure("检查更新失败，请重试", err_msg))
-            end
-        end,
-    })
+local function update_failure(title, detail)
+    local reason = tostring(detail):lower()
+    local hint = "请稍后重试。"
+    if reason:find("timeout") or reason:find("超时") then hint = "连接超时，请稍后重试。"
+    elseif reason:find("空间") or reason:find("no space") then hint = "空间不足，请腾出一些空间。"
+    elseif reason:find("校验") or reason:find("sha256") then hint = "下载的文件有问题，请重新下载。"
+    elseif reason:find("connect") or reason:find("网络") then hint = "请检查网络后重试。" end
+    return title .. "\n" .. hint
 end
 
-function M:_getFallbackVersionInfo()
-    local ok, res = self:_requestWithProxies({
+function M:ota(ok_callback)
+    local ui = TaskProg.steps({title = "更新插件", text = "正在检查更新", total = 4, hide_bar = true})
+    local close = function() ui:close() end
+    local function failed(title, err)
+        local detail = Error.extract_message(err or "未知错误")
+        Probe.fail("Update", title, RELEASE_API, nil, detail)
+        ui:done(update_failure(title, detail), title ~= "检查更新失败")
+    end
+    local function download(release)
+        ui:step(0, "正在下载更新包", true)
+        local report = function(step, text) ui:step(step, text) end
+        ui:run(function(ctx) return self:_downloadUpdate(release.info, ctx.progress) end, function(ok, value)
+            if not ok or not value or not value.path then
+                return failed("下载失败", type(value) == "table" and value.error or value)
+            end
+            ui:step(1, "正在准备安装文件", false)
+            local called, installed = Error.pcall(self._installUpdate, self, value.path, report)
+            if not called or installed ~= true then return failed("插件更新失败", installed) end
+            ui:prompt("更新完成，重启后生效。", {
+                {text = "稍后", callback = close},
+                {text = "重启", callback = function() close(); require("ui/uimanager"):restartKOReader() end},
+            })
+            if H.is_func(ok_callback) then ok_callback() end
+        end, report)
+    end
+    ui:run(function(ctx) return self:checkUpdate(ctx) end, function(ok, release)
+        if not ok or type(release) ~= "table" or release.error then
+            return failed("检查更新失败", type(release) == "table" and release.error or release)
+        end
+        if not release.state then return ui:done("已是最新版本") end
+        ui:prompt("发现新版本 " .. release.release_version .. "，是否更新？", {
+            {text = "稍后", callback = close},
+            {text = "更新", callback = function() download(release) end},
+        })
+    end)
+end
+
+function M:_getFallbackVersionInfo(ctx)
+    local ok, version, proxy = self:_queryWithProxies(ctx, {
         url = META_RAW_URL,
         timeout = 20,
-        method = "GET"
-    })
-
-    if ok and H.is_tbl(res) and H.is_str(res.data) then
-        local table_content = res.data:match("return%s*(%b{})")
-        if table_content then
-            local func = (loadstring or load)("return " .. table_content)
-            if func then
-                if setfenv then setfenv(func, {}) end
-                local success, meta_info = pcall(func)
-
-                if success and H.is_tbl(meta_info) and H.is_str(meta_info.version) then
-                    local normalized = string.match(meta_info.version, "v?([%d%.]+)")
-                    local download_url = string.format(RELEASE_DOWNLOAD_URL_FORMAT, normalized, UPDATE_ZIP_NAME)
-
-                    Probe.event("Update", "备用版本查询", normalized)
-                    return {
-                        asset_name = UPDATE_ZIP_NAME,
-                        download_url = download_url,
-                        latest_version = normalized
-                    }
-                end
-            end
-        end
-    end
-    return nil
+    }, function(res)
+        local body = H.is_tbl(res) and type(res.data) == "string" and res.data:match("return%s*(%b{})")
+        local _, version
+        if body then _, version = body:match([=[[%s{,]version%s*=%s*(["'])v?(%d[%d%.]*)%1]=]) end
+        return version, "备用版本信息无效"
+    end)
+    if not ok then return nil, version end
+    Probe.event("Update", "备用版本查询", version)
+    return {
+        asset_name = UPDATE_ZIP_NAME,
+        download_url = string.format(RELEASE_DOWNLOAD_URL_FORMAT, version, UPDATE_ZIP_NAME),
+        latest_version = version,
+        preferred_proxy = proxy,
+    }
 end
 
-function M:_getLatestReleaseInfo()
+local function query_release()
     local ok, res = makeRequest({
         url = RELEASE_API,
         timeout = 20,
@@ -243,27 +279,47 @@ function M:_getLatestReleaseInfo()
             ["User-Agent"] = "koreader-legado-plugin"
         }
     })
-    if ok and H.is_tbl(res) and res.data then
-        local success, data = decode_json(res.data)
-        if success and type(data) == "table" and data.tag_name and data.assets and data.assets[1] then
-            local latest_version_tag = data.tag_name
-            local assets = data.assets
-            local normalized_latest_version = string.match(latest_version_tag, "v?([%d%.]+)")
-            local download_url = assets[1].browser_download_url
-            local asset_name = assets[1].name or UPDATE_ZIP_NAME
-            return {
-                asset_name = asset_name,
-                download_url = download_url,
-                latest_version = normalized_latest_version
-            }
-        end
-    end
-
-    Probe.retry("Update", "版本查询", RELEASE_API, nil, "API 获取版本失败，尝试使用代理")
-    return self:_getFallbackVersionInfo()
+    if not (ok and H.is_tbl(res) and res.data) then return nil end
+    local decoded, data = decode_json(res.data)
+    if not (decoded and H.is_tbl(data) and H.is_str(data.tag_name) and H.is_tbl(data.assets)) then return nil end
+    local version = data.tag_name:match("v?([%d%.]+)")
+    local asset = data.assets[1]
+    if not (version and H.is_tbl(asset) and H.is_str(asset.browser_download_url)) then return nil end
+    return {
+        asset_name = asset.name or UPDATE_ZIP_NAME,
+        download_url = asset.browser_download_url,
+        latest_version = version,
+    }
 end
 
-function M:_downloadUpdate(release_info)
+function M:_getLatestReleaseInfo(ctx)
+    local function primary(scope)
+        local release = query_release()
+        if release then return release end
+        if not (scope and scope.is_cancelled()) then
+            Probe.retry("Update", "版本查询", RELEASE_API, nil, "API 获取版本失败，使用备用查询")
+        end
+    end
+    if not (ctx and ctx.fallback) then
+        return primary() or self:_getFallbackVersionInfo(ctx)
+    end
+
+    local release, source, prefetched = ctx.fallback(function(scope)
+        local info = primary(scope)
+        if not info then error("API 获取版本失败", 0) end
+        return info
+    end, function(scope)
+        local info, err = self:_getFallbackVersionInfo(scope)
+        if not info then error(err or "备用版本查询失败", 0) end
+        return info
+    end, { interrupt_http = true })
+    if source == "primary" and prefetched then
+        release.preferred_proxy = prefetched.preferred_proxy
+    end
+    return release
+end
+
+function M:_downloadUpdate(release_info, progress)
 
     if not (H.is_tbl(release_info) and release_info.asset_name and release_info.download_url) then
         return {
@@ -280,6 +336,8 @@ function M:_downloadUpdate(release_info)
         url = url,
         method = "GET",
         file_path = temp_zip_path,
+        preferred_proxy = release_info.preferred_proxy,
+        on_retry = progress and function() progress(0, "下载失败，正在换个地址") end,
         timeout = { 30, 300 },
         redirect = true,
     }
@@ -344,7 +402,7 @@ local function findPlgBaseDir(dir_path)
     return nil
 end
 
-function M:_installUpdate(update_zip_path)
+function M:_installUpdate(update_zip_path, report)
     if not (H.is_str(update_zip_path) and util.fileExists(update_zip_path)) then
         return "下载更新文件错误，请重试"
     end
@@ -363,6 +421,7 @@ function M:_installUpdate(update_zip_path)
         end
     end
 
+    if report then report(1, "正在准备安装文件") end
     Probe.event("Update", "解压插件", plg_path_tmp)
     pcall(ffiUtil.purgeDir, plg_path_tmp)
     FS.checkAndCreateFolder(plg_path_tmp)
@@ -375,6 +434,7 @@ function M:_installUpdate(update_zip_path)
         return err_msg
     end
 
+    if report then report(2, "正在检查插件文件") end
     local base_dir = findPlgBaseDir(plg_path_tmp)
     if not base_dir then
         local err_msg = "验证失败: 未找到有效插件包"
@@ -386,6 +446,7 @@ function M:_installUpdate(update_zip_path)
     Probe.event("Update", "安装插件", "验证通过，正在备份并部署新版本")
 
     pcall(ffiUtil.purgeDir, plg_path_bak)
+    if report then report(3, "正在备份当前版本") end
     local bak_ok, bak_err = os.rename(plg_path, plg_path_bak)
     if not bak_ok then
         local err_msg = "备份当前版本失败: " .. tostring(bak_err)
@@ -394,10 +455,12 @@ function M:_installUpdate(update_zip_path)
         return err_msg
     end
 
+    if report then report(3, "正在安装新版本") end
     local rename_ok, rename_err = os.rename(base_dir, plg_path)
     if not rename_ok then
         Probe.retry("Update", "安装插件", plg_path, nil,
             "目录重命名失败(" .. tostring(rename_err) .. ")，尝试降级复制")
+        if report then report(3, "替换失败，正在尝试复制") end
         rename_ok = FS.copyRecursive(base_dir, plg_path) and true or false
     end
 
@@ -422,6 +485,7 @@ function M:_installUpdate(update_zip_path)
         local err_msg = "替换目录失败: " .. tostring(rename_err or "复制失败")
         Probe.fail("Update", "安装插件", plg_path, nil, err_msg .. "，正在回滚旧版本")
 
+        if report then report(3, "安装失败，正在恢复旧版") end
         pcall(ffiUtil.purgeDir, plg_path)
         local rb_ok = os.rename(plg_path_bak, plg_path)
         if not rb_ok then
@@ -652,7 +716,7 @@ function M:getEngineDownloadUrl(tag)
     return get_engine_release_url() .. "legado_parser-" .. tag .. ".zip"
 end
 
-function M:downloadEngineSync(force)
+function M:downloadEngineSync(force, progress, prepare_only, ctx)
     local parser_ok, parser = pcall(require, "Legado.spore.local.parser")
     if not parser_ok then return false, "解析器不可用: " .. Error.extract_message(parser) end
 
@@ -683,38 +747,41 @@ function M:downloadEngineSync(force)
     cleanup_path(unpack_dir)
 
     local download_err, preferred_proxy
-    for _ = 1, 2 do
+    for attempt = 1, 2 do
+        if progress then progress(0, attempt == 1 and "正在检查版本" or "更新失败，正在重试") end
         cleanup_path(temp_zip)
-        local expected_zip_hash
-        local manifest_ok, manifest_response, manifest_proxy = self:_requestWithProxies({
+        local manifest_ok, checksum_or_err, manifest_proxy = self:_queryWithProxies(ctx, {
             url = self:getEngineManifestUrl(),
-            method = "GET",
+            on_retry = progress and function() progress(0, "读取失败，正在换个地址") end,
             timeout = 10,
-            maxtime = 20,
             redirect = true,
             preferred_proxy = preferred_proxy,
-            validate_response = function(response)
-                local manifest = decode_manifest(type(response) == "table" and response.data)
-                if not manifest then return false, "解析扩展 manifest 无效" end
-                if manifest.version ~= parser.PINNED_EXTENSION_VERSION then
-                    return false, "解析扩展 manifest 版本不匹配"
-                end
-                local checksum = get_manifest_checksum(manifest, zip_name)
-                if not checksum then return false, "暂无对应平台扩展包 (" .. tag .. ")" end
-                if #checksum ~= 64 or checksum:find("[^0-9a-f]") then
-                    return false, "解析扩展 manifest 校验值无效"
-                end
-                expected_zip_hash = checksum
-                return true
-            end,
-        })
+        }, function(response)
+            local manifest = decode_manifest(type(response) == "table" and response.data)
+            if not manifest then return nil, "解析扩展 manifest 无效" end
+            if manifest.version ~= parser.PINNED_EXTENSION_VERSION then
+                return nil, "解析扩展 manifest 版本不匹配", true
+            end
+            local checksum = get_manifest_checksum(manifest, zip_name)
+            if not checksum then return nil, "暂无对应平台扩展包 (" .. tag .. ")", true end
+            if #checksum ~= 64 or checksum:find("[^0-9a-f]") then
+                return nil, "解析扩展 manifest 校验值无效"
+            end
+            return checksum
+        end)
+        if ctx and ctx.is_cancelled() then return false, "cancelled" end
         if not manifest_ok then
             download_err = "获取解析扩展 manifest 失败: "
-                .. Error.extract_message(manifest_response or "网络错误")
+                .. Error.extract_message(checksum_or_err or "网络错误")
         else
+            local expected_zip_hash = checksum_or_err
             preferred_proxy = manifest_proxy
+            if progress then progress(0.2, "正在下载扩展包") end
             local request_ok, request_err = self:_requestWithProxies({
                 url = self:getEngineDownloadUrl(tag),
+                on_retry = progress and function(reason)
+                    progress(0.2, tostring(reason or ""):find("校验", 1, true) and "文件有问题，正在重新下载" or "下载失败，正在换个地址")
+                end,
                 method = "GET",
                 file_path = temp_zip,
                 timeout = { 30, 300 },
@@ -725,6 +792,7 @@ function M:downloadEngineSync(force)
                         or (lfs.attributes(temp_zip, "size") or 0) <= 0 then
                         return false, "下载文件为空"
                     end
+                    if progress then progress(0.4, "正在检查下载的文件") end
                     local actual_hash, hash_err = hash_file(temp_zip)
                     if not actual_hash then return false, hash_err end
                     if actual_hash ~= expected_zip_hash then
@@ -745,6 +813,7 @@ function M:downloadEngineSync(force)
         return false, download_err
     end
 
+    if progress then progress(0.6, "正在准备安装文件") end
     FS.checkAndCreateFolder(unpack_dir)
     local extract_ok, extract_err = _unZip(temp_zip, unpack_dir)
     cleanup_path(temp_zip)
@@ -759,6 +828,11 @@ function M:downloadEngineSync(force)
         return false, "解压成功但未找到 " .. ext_name
     end
 
+    if prepare_only then
+        return true, {staged = staged_path, target = target_path, dir = unpack_dir}, is_update
+    end
+
+    if progress then progress(0.8, "正在安装扩展") end
     local install_ok, install_err = install_engine_binary(parser, staged_path, target_path)
     cleanup_path(unpack_dir)
     if not install_ok then return false, install_err end
@@ -794,44 +868,61 @@ function M:ensureEngineLibrary(on_success, on_fail, force, options)
     end
 
     local function start_download()
-        TaskProg.loading({
-            text = force and "正在更新解析扩展..." or "正在安装解析扩展...",
-            dismissable = true,
-            runnable = function()
-                local called, ok, result, need_restart = Error.pcall(self.downloadEngineSync, self, force)
-                if not called then return { false, ok } end
-                return { ok, result, need_restart }
-            end,
-            on_cancel = function(pid)
-                if pid then
-                    pcall(ffiUtil.terminateSubProcess, pid)
-                end
-                MessageBox:notice("已取消下载")
-            end,
-            callback = function(state, result)
-                if not state and result == "cancelled" then return end
-                if state and type(result) == "table" and result[1] == true then
-                    local target_path = result[2]
-                    local need_restart = result[3]
-                    if need_restart then
-                        MessageBox:askForRestart("解析扩展已更新，请重启 KOReader 以生效。")
-                    else
-                        local status = get_engine_status(parser)
-                        if not status.usable then
-                            local message = status.error or "ABI/版本不兼容"
-                            if on_fail then on_fail("扩展安装后校验失败: " .. tostring(message)) end
-                            return
-                        end
-                        if on_success then on_success(target_path) end
-                    end
-                else
-                    local err = state and type(result) == "table" and result[2] or result
-                    local message = Error.extract_message(err or "未知错误")
-                    Probe.fail("Update", "安装解析扩展", "", nil, message)
-                    if on_fail then on_fail(message) end
-                end
-            end,
+        local initial_text = force and "正在更新解析扩展..." or "正在安装解析扩展..."
+        local ui = TaskProg.steps({
+            title = "解析扩展",
+            text = initial_text,
+            total = 5,
+            on_cancel = function() MessageBox:notice("已取消下载") end,
         })
+        local function finish(state, result)
+            if not state and result == "cancelled" then return end
+            if state and type(result) == "table" and result[1] == true then
+                local target_path, need_restart = result[2], result[3]
+                if need_restart then
+                    ui:prompt("解析扩展已更新，重启后生效。", {
+                        {text = "稍后", callback = function() ui:close() end},
+                        {text = "重启", callback = function() ui:close(); require("ui/uimanager"):restartKOReader() end},
+                    })
+                    return
+                end
+                local status = get_engine_status(parser)
+                if not status.usable then
+                    local message = status.error or "ABI/版本不兼容"
+                    if on_fail then on_fail("扩展安装后校验失败: " .. tostring(message), true) end
+                    ui:done(update_failure("扩展未能启用", message), true)
+                    return
+                end
+                ui:close()
+                if on_success then on_success(target_path) end
+            else
+                local err = state and type(result) == "table" and result[2] or result
+                local message = Error.extract_message(err or "未知错误")
+                Probe.fail("Update", "安装解析扩展", "", nil, message)
+                if on_fail then on_fail(message, true) end
+                ui:done(update_failure("扩展安装失败", message), true)
+            end
+        end
+        ui:run(function(ctx)
+            local called, ok, result, need_restart = Error.pcall(self.downloadEngineSync, self, force, ctx and ctx.progress, true, ctx)
+            if not called then return { false, ok } end
+            return { ok, result, need_restart }
+        end, function(state, result)
+            if state and result[1] and type(result[2]) == "table" then
+                local files, restart = result[2], result[3]
+                ui:step(4, "正在安装扩展", false)
+                ui:run(function()
+                    local called, ok, err = Error.pcall(install_engine_binary, parser, files.staged, files.target)
+                    cleanup_path(files.dir)
+                    if not called or not ok then return {false, err or ok} end
+                    return {true, files.target, restart}
+                end, finish)
+            else
+                finish(state, result)
+            end
+        end, function(ratio, msg)
+            ui:step(math.floor(ratio * 5 + 0.5), msg or initial_text)
+        end)
     end
 
     if force then

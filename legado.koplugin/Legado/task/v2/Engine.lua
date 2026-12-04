@@ -6,42 +6,21 @@ local ProcessStream = require("Legado.task.v2.ProcessStream")
 local RateGate = require("Legado.task.v2.RateGate")
 local Task = TaskModule.Task
 local create_task_context = TaskModule.create_task_context
+local CopasRuntime = require("Legado.Helper.CopasRuntime")
 
 local Engines = {}
 local BUFFER_RESULT_PREFIX = "\0legado-result-buffer\1"
 
-local copas_pump_running = false
-
-local function ensure_copas_pump(copas)
-    if copas_pump_running then return end
-    copas_pump_running = true
-    local function pump_copas()
-        if copas.finished() then
-            copas_pump_running = false
-            return
-        end
-        copas.step(0)
-        if not copas.finished() and UIManager and UIManager.scheduleIn then
-            UIManager:scheduleIn(0.05, pump_copas)
-        else
-            copas_pump_running = false
-        end
-    end
-    if UIManager and UIManager.nextTick then
-        UIManager:nextTick(pump_copas)
-    elseif UIManager and UIManager.scheduleIn then
-        UIManager:scheduleIn(0, pump_copas)
-    else
-        copas_pump_running = false
-    end
+local function ensure_copas_pump()
+    CopasRuntime.ensure_pump(UIManager)
 end
 
 local CopasEngine = {}
 CopasEngine.__index = CopasEngine
 
 function CopasEngine.start(task)
-    local ok_copas, copas = pcall(require, "Legado.vendor.copas")
-    if not ok_copas or not copas then
+    local copas = CopasRuntime.get()
+    if not copas then
         task:fail("copas_module_not_available")
         return nil
     end
@@ -239,19 +218,27 @@ function ProcessEngine.start(task)
         local job_finished = false
 
         copas.addthread(function()
-            local deadline = (task.timeout and task.timeout > 0) and (socket.gettime() + task.timeout) or nil
+            local now = socket.gettime()
+            local deadline = (task.timeout and task.timeout > 0) and (now + task.timeout) or nil
+            local idle_timeout = (task.idle_timeout and task.idle_timeout > 0) and task.idle_timeout or nil
+            task._last_activity = now
             local sleep_interval = 0.1
 
             while not job_finished and not stream._closed do
                 stream:poll_control()
                 if stream:is_cancelled() then break end
 
-                local now = socket.gettime()
-                if deadline then
-                    if now >= deadline then
+                now = socket.gettime()
+                local idle_deadline = idle_timeout and ((task._last_activity or now) + idle_timeout) or nil
+                local effective = deadline
+                if idle_deadline and (not effective or idle_deadline < effective) then
+                    effective = idle_deadline
+                end
+                if effective then
+                    if now >= effective then
                         stream:cancel("timeout")
                         break
-                    elseif (deadline - now) < 1.0 then
+                    elseif (effective - now) < 1.0 then
                         sleep_interval = 0.03
                     end
                 end
@@ -290,7 +277,7 @@ function ProcessEngine.start(task)
             end
         end)
 
-        while not job_finished do copas.step(0.02) end
+        while not job_finished do copas.step(0.2) end
 
         if job_error then error(job_error) end
 

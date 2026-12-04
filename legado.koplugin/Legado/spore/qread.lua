@@ -1,5 +1,4 @@
 local util = require("util")
-local logger = require("logger")
 local socket_url = require("socket.url")
 local H = require("Legado/Helper")
 local safe_pcall = require("Legado.Helper.Error").pcall
@@ -9,13 +8,85 @@ local Probe = require("Legado.Helper.Probe")
 local TextTransformRules = require("Legado.Helper.TextTransformRules")
 
 local M = LegadoSpec:extend{
-  name = "qread",
-  client = nil,
-  settings = nil,
+    name = "qread",
+    client = nil,
+    settings = nil,
 }
 
 function M:init()
     LegadoSpec.init(self)
+end
+
+local function map_pages(count, worker_fn, concurrency)
+    local results = {}
+    if count <= 0 then return results end
+    local CopasRuntime = require("Legado.Helper.CopasRuntime")
+    local copas = (count > 1 and CopasRuntime.is_copas()) and CopasRuntime.get_loaded() or nil
+    if not copas then
+        for i = 1, count do
+            results[i] = { worker_fn(i) }
+        end
+        return results
+    end
+
+    local limit = math.max(1, math.min(concurrency or 4, count))
+    local next_idx = 0
+    local done_workers = 0
+    local waiter = coroutine.running()
+
+    for _ = 1, limit do
+        copas.addthread(function()
+            while true do
+                next_idx = next_idx + 1
+                local idx = next_idx
+                if idx > count then break end
+                local ok, a, b = pcall(worker_fn, idx)
+                results[idx] = ok and { a, b } or { nil, tostring(a) }
+            end
+            done_workers = done_workers + 1
+            if done_workers >= limit and waiter then
+                copas.wakeup(waiter)
+            end
+        end)
+    end
+
+    while done_workers < limit do
+        copas.pauseforever()
+    end
+    return results
+end
+
+local function buildBookPayload(bookinfo)
+    return {
+        name = bookinfo.name,
+        author = bookinfo.author or '',
+        bookUrl = bookinfo.bookUrl,
+        origin = bookinfo.origin,
+        originName = bookinfo.originName or '',
+        originOrder = bookinfo.originOrder or 0,
+        durChapterIndex = bookinfo.durChapterIndex or 0,
+        durChapterPos = bookinfo.durChapterPos or 0,
+        durChapterTime = bookinfo.durChapterTime or 0,
+        durChapterTitle = bookinfo.durChapterTitle or '',
+        wordCount = bookinfo.wordCount or '',
+        intro = bookinfo.intro or '',
+        totalChapterNum = bookinfo.totalChapterNum or 0,
+        kind = bookinfo.kind or '',
+        type = bookinfo.type or 0,
+    }
+end
+
+local function resolveProxyUrl(self, raw_url)
+    local server_address = (self.settings and self.settings.server_address or ""):gsub("/+$", "")
+    if string.sub(raw_url, 1, 1) == "/" then
+        return socket_url.absolute(server_address, raw_url), true
+    end
+    if string.sub(raw_url, 1, 8) == "baseurl/" then
+        local url_path = string.sub(raw_url, 8)
+        if string.sub(url_path, 1, 1) ~= "/" then url_path = "/" .. url_path end
+        return server_address .. url_path, true
+    end
+    return server_address .. '/proxypng?url=' .. util.urlEncode(raw_url), false
 end
 
 function M:reader3Login()
@@ -24,7 +95,7 @@ function M:reader3Login()
     local reader3_pwd = self.settings.reader3_pwd
 
     if not (H.is_str(reader3_un) and H.is_str(reader3_pwd) and
-                    reader3_pwd ~= "" and reader3_un ~= "") then
+            reader3_pwd ~= "" and reader3_un ~= "") then
         return false, '认证信息设置不全'
     end
 
@@ -70,7 +141,7 @@ function M:_getBookshelfPage()
             oldmd5 = "e10adc3949ba59abbe56e057f20f883e"
         })
     end, nil, {
-      timeouts = {6, 10}
+        timeouts = {6, 10}
     }, 'getBookshelfPage')
 end
 
@@ -86,8 +157,8 @@ function M:getBookshelfNew(callback)
     local all_books = {}
     local errors = {}
 
-    for p = 1, total_pages do
-        local page_data, page_err = self:handleResponse(function()
+    local pages = map_pages(total_pages, function(p)
+        return self:handleResponse(function()
             return self.client:getBookshelfNew({
                 md5 = md5,
                 page = tostring(p),
@@ -95,7 +166,10 @@ function M:getBookshelfNew(callback)
         end, nil, {
             timeouts = {8, 12}
         }, 'getBookshelf')
+    end, 4)
 
+    for p = 1, total_pages do
+        local page_data, page_err = pages[p][1], pages[p][2]
         if H.is_tbl(page_data) then
             for _, book in ipairs(page_data) do
                 table.insert(all_books, book)
@@ -105,7 +179,7 @@ function M:getBookshelfNew(callback)
         end
     end
 
-    if #errors > 0 and #all_books == 0 then
+    if #errors > 0 then
         return nil, table.concat(errors, "; ")
     end
 
@@ -121,25 +195,25 @@ function M:getBookshelfNew(callback)
 end
 
 function M:getChapterListNew(bookinfo, callback)
-    if not (H.is_tbl(bookinfo) and bookinfo.bookUrl) then
-      return nil, "参数错误"
+    if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.bookUrl)) then
+        return nil, "参数错误"
     end
 
     local bookUrl = bookinfo.bookUrl
-    local bookSourceUrl = bookinfo.origin
+    local bookSourceUrl = bookinfo.bookSourceUrl or bookinfo.origin
     local bookname = H.is_str(bookinfo.name) and bookinfo.name or (H.is_str(bookinfo.bookname) and bookinfo.bookname or "")
     local needRefresh = bookinfo.refresh == true and 1 or 0
     return self:handleResponse(function()
-          return self.client:getChapterListNew({
-              bookSourceUrl = bookSourceUrl,
-              url = bookUrl,
-              needRefresh = needRefresh,
-              useReplaceRule = 1,
-              bookname = bookname,
-          })
+        return self.client:getChapterListNew({
+            bookSourceUrl = bookSourceUrl,
+            url = bookUrl,
+            needRefresh = needRefresh,
+            useReplaceRule = 1,
+            bookname = bookname,
+        })
     end, callback, {
-      timeouts = {10, 18}
-  }, 'getChapterList')
+        timeouts = {10, 18}
+    }, 'getChapterList')
 end
 
 function M:getBookContentNew(chapter, callback)
@@ -147,36 +221,37 @@ function M:getBookContentNew(chapter, callback)
         return nil, 'getBookContent参数错误'
     end
 
-  local bookUrl = chapter.bookUrl
-  local down_chapters_index = chapter.chapters_index
-  local bookSourceUrl = chapter.origin
-  local bookname = H.is_str(chapter.name) and chapter.name or ""
+    local bookUrl = chapter.bookUrl
+    local down_chapters_index = chapter.chapters_index
+    local bookSourceUrl = chapter.bookSourceUrl or chapter.origin
+    local bookname = H.is_str(chapter.name) and chapter.name or ""
 
-  local ret, err_msg = self:handleResponse(function()
-      return self.client:getBookContentNew({
-          url = bookUrl,
-          index = down_chapters_index,
-          bookSourceUrl = bookSourceUrl,
-          useReplaceRule = 1,
-          bookname = bookname,
-          type = 0,
-      })
-  end, callback, {
-      timeouts = {18, 25}
-  }, 'getBookContent')
+    local ret, err_msg = self:handleResponse(function()
+        return self.client:getBookContentNew({
+            url = bookUrl,
+            index = down_chapters_index,
+            bookSourceUrl = bookSourceUrl,
+            useReplaceRule = 1,
+            bookname = bookname,
+            type = 0,
+        })
+    end, callback, {
+        timeouts = {18, 25}
+    }, 'getBookContent')
 
-  if not H.is_tbl(ret) then
+    if not H.is_tbl(ret) then
         return nil, err_msg and tostring(err_msg) or "未知错误"
-  end
-  return ret.text or "null"
+    end
+    return ret.text or "null"
 end
+
 function M:_getBookSourcesPage()
     return self:handleResponse(function()
         return self.client:getBookSourcesPage({
             oldmd5 = "e10adc3949ba59abbe56e057f20f883e"
         })
     end, nil, {
-      timeouts = {6, 10}
+        timeouts = {6, 10}
     }, 'getBookSourcesPage')
 end
 
@@ -192,8 +267,8 @@ function M:getBookSourcesListNew(callback)
     local all_sources = {}
     local errors = {}
 
-    for p = 1, total_pages do
-        local page_data, page_err = self:handleResponse(function()
+    local pages = map_pages(total_pages, function(p)
+        return self:handleResponse(function()
             return self.client:getBookSourcesNew({
                 md5 = md5,
                 page = tostring(p),
@@ -201,7 +276,10 @@ function M:getBookSourcesListNew(callback)
         end, nil, {
             timeouts = {8, 18}
         }, 'getBookSourcesList')
+    end, 4)
 
+    for p = 1, total_pages do
+        local page_data, page_err = pages[p][1], pages[p][2]
         if H.is_tbl(page_data) then
             for _, source in ipairs(page_data) do
                 table.insert(all_sources, source)
@@ -259,62 +337,29 @@ function M:saveBook(bookinfo, callback)
     end
 
     return self:handleResponse(function()
-        return self.client:saveBook({
-            name = bookinfo.name,
-            author = bookinfo.author,
-            bookUrl = bookinfo.bookUrl,
-            origin = bookinfo.origin,
-            originName = bookinfo.originName,
-            originOrder = bookinfo.originOrder or 0,
-            durChapterIndex = bookinfo.durChapterIndex or 0,
-            durChapterPos = bookinfo.durChapterPos or 0,
-            durChapterTime = bookinfo.durChapterTime or 0,
-            durChapterTitle = bookinfo.durChapterTitle or '',
-            wordCount = bookinfo.wordCount or '',
-            intro = bookinfo.intro or '',
-            totalChapterNum = bookinfo.totalChapterNum or 0,
-            kind = bookinfo.kind or '',
-            type = bookinfo.type or 0
-        })
-
+        return self.client:saveBook(buildBookPayload(bookinfo))
     end, callback, {
         timeouts = {10, 12}
     }, 'saveBook')
-  end
+end
 
-  function M:deleteBook(bookinfo, callback)
+function M:deleteBook(bookinfo, callback)
     if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.name) and H.is_str(bookinfo.origin) and H.is_str(bookinfo.bookUrl)) then
         return nil, "deleteBook参数错误"
     end
 
     return self:handleResponse(function()
-        return self.client:deleteBook({
-            name = bookinfo.name,
-            author = bookinfo.author,
-            bookUrl = bookinfo.bookUrl,
-            origin = bookinfo.origin,
-            originName = bookinfo.originName,
-            originOrder = bookinfo.originOrder or 0,
-            durChapterIndex = bookinfo.durChapterIndex or 0,
-            durChapterPos = bookinfo.durChapterPos or 0,
-            durChapterTime = bookinfo.durChapterTime or 0,
-            durChapterTitle = bookinfo.durChapterTitle or '',
-            wordCount = bookinfo.wordCount or '',
-            intro = bookinfo.intro or '',
-            totalChapterNum = bookinfo.totalChapterNum or 0,
-            kind = bookinfo.kind or '',
-            type = bookinfo.type or 0
-        })
+        return self.client:deleteBook(buildBookPayload(bookinfo))
     end, callback, {
         timeouts = {6, 8}
     }, 'deleteBook')
-  end
+end
 
 function M:getBookSourcesList(callback)
     local summaries, err = self:getBookSourcesListNew()
     if not summaries then return nil, err end
     local json = require("json")
-    local sources = {}
+    local batches = {}
     for first = 1, #summaries, 50 do
         local ids, metadata = {}, {}
         for index = first, math.min(first + 49, #summaries) do
@@ -325,9 +370,19 @@ function M:getBookSourcesList(callback)
             ids[#ids + 1] = item.bookSourceUrl
             metadata[item.bookSourceUrl] = item
         end
-        local raw, fetch_err = self:handleResponse(function()
-            return self.client:getBookSourceJson({ spore_payload = ids })
+        batches[#batches + 1] = { ids = ids, metadata = metadata }
+    end
+
+    local fetched = map_pages(#batches, function(b_idx)
+        return self:handleResponse(function()
+            return self.client:getBookSourceJson({ spore_payload = batches[b_idx].ids })
         end, nil, { timeouts = {20, 30} }, 'getBookSourceJson')
+    end, 4)
+
+    local sources = {}
+    for b_idx, spec in ipairs(batches) do
+        local ids, metadata = spec.ids, spec.metadata
+        local raw, fetch_err = fetched[b_idx][1], fetched[b_idx][2]
         local ok, batch = pcall(json.decode, raw or "")
         if not ok or type(batch) ~= "table" or #batch ~= #ids then
             return nil, fetch_err or "完整书源批量数据异常"
@@ -354,6 +409,9 @@ function M:getBookSourcesList(callback)
 end
 
 function M:getBookSourcesExploreUrl(bookSourceUrl, callback)
+    if not (H.is_str(bookSourceUrl) and bookSourceUrl ~= "") then
+        return nil, "获取书源探索参数错误"
+    end
     local ret, err_msg = self:handleResponse(function()
         return self.client:getBookSourcesExploreUrl({
             bookSourceUrl = bookSourceUrl,
@@ -400,7 +458,7 @@ end
 
 function M:getAvailableBookSource(options, on_finish, on_chunk)
     if not (H.is_tbl(options) and H.is_str(options.book_url) and
-            H.is_str(options.name) and options.name~= "" ) then
+            H.is_str(options.name) and options.name ~= "") then
         if H.is_func(on_finish) then on_finish(false, '获取可用书源参数错误') end
         return nil
     end
@@ -488,7 +546,7 @@ function M:changeBookSource(new_book_source, callback)
 end
 
 function M:refreshBookContent(chapter, callback)
-    if not (H.is_tbl(chapter) and H.is_str(chapter.bookUrl)) then
+    if not (H.is_tbl(chapter) and H.is_str(chapter.bookUrl) and H.is_num(chapter.chapters_index)) then
         return nil, '刷新章节出错'
     end
     local bookUrl = chapter.bookUrl
@@ -504,7 +562,7 @@ function M:refreshBookContent(chapter, callback)
 end
 
 function M:saveBookProgress(chapter, callback)
-    if not (H.is_tbl(chapter) and H.is_str(chapter.title) and H.is_str(chapter.bookUrl)) then
+    if not (H.is_tbl(chapter) and H.is_str(chapter.title) and H.is_str(chapter.bookUrl) and H.is_num(chapter.chapters_index)) then
         return nil, '参数错误'
     end
     local chapters_index = chapter.chapters_index
@@ -520,7 +578,7 @@ function M:saveBookProgress(chapter, callback)
     end, callback, {
         timeouts = {3, 5}
     }, 'saveBookProgress')
-  end
+end
 
 function M:getReplaceRules(callback)
     return self:handleResponse(function()
@@ -541,10 +599,14 @@ function M:getReplaceRules(callback)
 
         local all_rules = {}
         local errors = {}
-        for p = 1, total_pages do
-            local rules_data, rules_err = self:handleResponse(function()
+        local pages = map_pages(total_pages, function(p)
+            return self:handleResponse(function()
                 return self.client:getReplaceRulesNew({ md5 = meta.md5, page = tostring(p), v = os.time() })
             end)
+        end, 4)
+
+        for p = 1, total_pages do
+            local rules_data, rules_err = pages[p][1], pages[p][2]
             local valid, validation_err = TextTransformRules.validateSnapshot(rules_data)
             if valid then
                 for _, rule in ipairs(rules_data) do
@@ -567,20 +629,12 @@ end
 
 function M:getProxyCoverUrl(coverUrl)
     if not H.is_str(coverUrl) or coverUrl == "" then return coverUrl end
-    local server_address = self.settings.server_address:gsub("/+$", "")
-    if string.sub(coverUrl, 1, 1) == "/" then
-        return socket_url.absolute(server_address, coverUrl)
-    end
-    if string.sub(coverUrl, 1, 8) == "baseurl/" then
-        local url_path = string.sub(coverUrl, 8)
-        if string.sub(url_path, 1, 1) ~= "/" then url_path = "/" .. url_path end
-        return server_address .. url_path
-    end
+    local resolved, is_direct = resolveProxyUrl(self, coverUrl)
+    if is_direct then return resolved end
     if coverUrl:match("^%s*[hH][tT][tT][pP][sS]?://") then
-        local proxy = server_address .. '/proxypng?url=' .. util.urlEncode(coverUrl)
-        return { proxy, coverUrl }
+        return { resolved, coverUrl }
     end
-    return server_address .. '/proxypng?url=' .. util.urlEncode(coverUrl)
+    return resolved
 end
 
 function M:getProxyImageUrl(_, img_src)
@@ -588,19 +642,11 @@ function M:getProxyImageUrl(_, img_src)
     if string.sub(img_src, 1, 11) == "data:image/" then
         return img_src
     end
-    if string.sub(img_src, 1, 3) == "dp:"  then
+    if string.sub(img_src, 1, 3) == "dp:" then
         return ""
     end
-    local server_address = self.settings.server_address:gsub("/+$", "")
-    if string.sub(img_src, 1, 1) == "/" then
-        return socket_url.absolute(server_address, img_src)
-    end
-    if string.sub(img_src, 1, 8) == "baseurl/" then
-        local url_path = string.sub(img_src, 8)
-        if string.sub(url_path, 1, 1) ~= "/" then url_path = "/" .. url_path end
-        return server_address .. url_path
-    end
-    return server_address .. '/proxypng?url=' .. util.urlEncode(img_src)
+    local resolved = resolveProxyUrl(self, img_src)
+    return resolved
 end
 
 function M:_getSearchBookSources()
@@ -637,10 +683,17 @@ function M:searchBookMulti(options, on_chunk, on_finish)
         return nil
     end
 
+    local url_filter
+    if H.is_tbl(options.book_source_urls) and #options.book_source_urls > 0 then
+        url_filter = {}
+        for _, u in ipairs(options.book_source_urls) do
+            if H.is_str(u) and u ~= "" then url_filter[u] = true end
+        end
+    end
     local active_sources = {}
     for _, source in ipairs(book_sources) do
         if H.is_tbl(source) and source.enabled and H.is_str(source.bookSourceUrl) and
-                source.bookSourceUrl ~= "" then
+                source.bookSourceUrl ~= "" and (not url_filter or url_filter[source.bookSourceUrl]) then
             table.insert(active_sources, {
                 bookSourceUrl = source.bookSourceUrl,
                 bookSourceName = source.bookSourceName,
@@ -672,7 +725,7 @@ function M:searchBookMulti(options, on_chunk, on_finish)
     }
 
     local TaskQueue = require("Legado.task.v2")
-    local task = TaskQueue.spawn(function(ctx)
+    local task = TaskQueue.run(function(ctx)
         local qread_mod = require("Legado.spore.qread")
         local bookutil = require("Legado.spore.bookutil")
         local inst = qread_mod:new({ settings = server_settings })
@@ -710,7 +763,7 @@ function M:searchBookMulti(options, on_chunk, on_finish)
         end, 4)
 
         return true
-    end, { timeout = 120 })
+    end, nil, { channel = "search_stream", engine = "copas", timeout = 120 })
 
     if H.is_func(on_chunk) then
         task:on("chunk", on_chunk)

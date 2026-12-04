@@ -60,7 +60,7 @@ function M.resolve(info, source, book)
     return { url = url, name = info.name ~= "" and info.name or book.name, headers = headers }
 end
 
-function M.downloadResource(resource, temp, output_dir)
+function M.stageResource(resource, temp)
     if type(temp) ~= "string" or temp == "" then return nil, "缺少下载临时文件路径" end
     local urlutil = require("socket.url")
     local url = resource.url
@@ -68,7 +68,6 @@ function M.downloadResource(resource, temp, output_dir)
     for key, value in pairs(resource.headers) do headers[key] = value end
     headers["Accept-Encoding"] = "identity"
     local FS = require("Legado.Helper.FS")
-    local dir = output_dir or require("Legado.Helper.Env").getHomeDir()
     local function fail(message)
         os.remove(temp)
         return nil, message
@@ -115,18 +114,22 @@ function M.downloadResource(resource, temp, output_dir)
     filename = filename:gsub("[%c]", "_"):gsub("[/\\]", "_")
     filename = FS.getSafeFilename(filename)
     if filename == "" or filename == "." or filename == ".." then return fail("无效下载文件名") end
+    return filename
+end
+
+function M.publishResource(temp, output_dir, filename)
+    local dir = output_dir or require("Legado.Helper.Env").getHomeDir()
+    local FS = require("Legado.Helper.FS")
     local path = FS.joinPath(dir, filename)
+    local function fail(message)
+        os.remove(temp)
+        return nil, message
+    end
     local lfs = require("libs/libkoreader-lfs")
     local lock = path .. ".legado-saving"
-    local locked = lfs.mkdir(lock)
-    if not locked then
-        local attr = lfs.attributes(lock)
-        if attr and attr.mode == "directory" and attr.modification
-                and os.time() - attr.modification > 300 and lfs.rmdir(lock) then
-            locked = lfs.mkdir(lock)
-        end
+    if not FS.tryAcquireDirectoryLock(lock, 300) then
+        return fail("同名文件正在保存，请稍后重试")
     end
-    if not locked then return fail("同名文件正在保存，请稍后重试") end
     local message
     if lfs.symlinkattributes(path) then
         message = "同名文件已存在，请更换目录或重命名后重试"
@@ -136,6 +139,12 @@ function M.downloadResource(resource, temp, output_dir)
     lfs.rmdir(lock)
     if message then return fail(message) end
     return path
+end
+
+function M.downloadResource(resource, temp, output_dir)
+    local filename, err = M.stageResource(resource, temp)
+    if not filename then return nil, err end
+    return M.publishResource(temp, output_dir, filename)
 end
 
 return M

@@ -179,18 +179,13 @@ local function load_outline_map(data,meta)
     local FT=require('ffi/freetype')
     local ft=ffi.loadlib('freetype','6')
     require('ffi/posix_h')
-    ffi.cdef[[int mkstemp(char *);]]
     local folder=require('Legado.Helper.Env').getTempDirectory()
     local lfs=require('libs/libkoreader-lfs')
     if type(folder)~='string' or lfs.symlinkattributes(folder,'mode')~='directory' then
         reject('permission_denied','invalid trusted font temporary directory')
     end
-    local template=folder..'/font-XXXXXX'
-    local name=ffi.new('char[?]',#template+1)
-    ffi.copy(name,template,#template)
-    local fd=ffi.C.mkstemp(name)
-    if fd<0 then reject('operation_failed','font temporary file creation failed') end
-    local path=ffi.string(name)
+    local path,fd=require('Legado.Helper.FS').openTempFile(folder..'/font-XXXXXX')
+    if not path then reject('operation_failed','font temporary file creation failed') end
     local size
     local ok,result=pcall(function()
         local position=0

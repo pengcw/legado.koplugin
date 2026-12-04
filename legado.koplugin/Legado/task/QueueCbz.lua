@@ -1,9 +1,10 @@
 local logger = require("logger")
 local util = require("util")
-local TaskQueue = require("Legado.task.Queue")
+local TaskQueue = require("Legado.task.v2")
 local ZipUtil = require("Legado.Helper.ZipUtil")
 local ZipWrite = ZipUtil.Writer
 local ImageUtil = require("Legado.Helper.ImageUtil")
+local image_meta = require("Legado.Helper.image_meta")
 local H = require("Legado/Helper")
 local FS = require("Legado.Helper.FS")
 local Probe = require("Legado.Helper.Probe")
@@ -127,7 +128,7 @@ function M:_finalize(is_aborted)
         self.channel = nil
         self.channel_name = nil
         if channel_name then
-            pcall(TaskQueue.destroyChannel, TaskQueue, channel_name)
+            pcall(TaskQueue.destroyChannel, channel_name)
         end
     end
 end
@@ -176,7 +177,10 @@ function M:start(params)
     self.writer = writer
 
     self.channel_name = self.params.channel_name or ("cbz_writer_" .. tostring(self))
-    self.channel = TaskQueue:createChannel(self.channel_name, max_workers, nil)
+    self.channel = TaskQueue.channel(self.channel_name, {
+        max_workers = max_workers,
+        retry = { max = max_retries, delay = 0.5, backoff = 1.5 },
+    })
 
     if self.params.on_start then pcall(self.params.on_start, self.total) end
 
@@ -185,29 +189,17 @@ function M:start(params)
         return true
     end
 
-    self.channel:executeBatch({
-        items = self.images,
-        max_retries = max_retries,
-        timeout = self.params.timeout or 1200,
-        returns_string = true,
-        task_func = function(item)
-            if type(item) ~= "table" then return false, "invalid item" end
-            if item.data ~= nil then return item.data end
-            local url = item.url
-            if type(url) ~= "string" or url == "" then return false, "missing url" end
-            local data = downimg(url, item)
-            if type(data) ~= "string" or #data == 0 then return false, "empty image data" end
-            return data
-        end,
-        on_start = function(index, item, retry)
-            if self.params.on_item_start then pcall(self.params.on_item_start, index, item, retry) end
-        end,
-        on_item_end = function(index, item, success, result, retries_used)
-            if self.aborted then return true end
-            if type(self.params.check_running) == "function" and self.params.check_running() then
-                self.aborted = true
-                return true
-            end
+    local remaining = self.total
+    local item_timeout = self.params.timeout or 1200
+
+    local function handle_item_end(index, item, success, result, retries_used)
+        local should_abort = false
+        if self.aborted then
+            should_abort = true
+        elseif type(self.params.check_running) == "function" and self.params.check_running() then
+            self.aborted = true
+            should_abort = true
+        else
             self.completed = self.completed + 1
             if not success or (type(result) ~= "string" or #result == 0) then
                 self.failed = self.failed + 1
@@ -220,43 +212,75 @@ function M:start(params)
                 if not self.params.allow_failed then
                     logger.warn(string.format("CBZBatchWriter: download failed for [%s]: %s", item.name, err_msg))
                     self.aborted = true
-                    return true
+                    should_abort = true
                 end
-                return false
-            end
-
-            local add_ok, ret, add_err = pcall(self.writer.add, self.writer, item.name, result, true)
-            if not add_ok or ret == false then
-                self.failed = self.failed + 1
-                self.aborted = true
-                local add_msg = add_ok and (add_err or "zip add failed") or tostring(ret)
-                logger.err("CBZBatchWriter: ZIP add failed:", item.name, add_msg)
-
-                if self.params.on_progress then
-                    pcall(self.params.on_progress, self.completed, self.total, index, item, false, add_msg, retries_used)
+            else
+                if item.auto_page then
+                    item.name = string.format("%d.%s", item.auto_page, image_meta.sniff_format(result) or "img")
                 end
-                return true
-            end
+                local add_ok, ret, add_err = pcall(self.writer.add, self.writer, item.name, result, true)
+                if not add_ok or ret == false then
+                    self.failed = self.failed + 1
+                    self.aborted = true
+                    local add_msg = add_ok and (add_err or "zip add failed") or tostring(ret)
+                    logger.err("CBZBatchWriter: ZIP add failed:", item.name, add_msg)
 
-            self.succeeded = self.succeeded + 1
-            if self.params.on_progress then
-                pcall(self.params.on_progress, self.completed, self.total, index, item, true, nil, retries_used)
+                    if self.params.on_progress then
+                        pcall(self.params.on_progress, self.completed, self.total, index, item, false, add_msg, retries_used)
+                    end
+                    should_abort = true
+                else
+                    self.succeeded = self.succeeded + 1
+                    if self.params.on_progress then
+                        pcall(self.params.on_progress, self.completed, self.total, index, item, true, nil, retries_used)
+                    end
+                end
             end
-
-            return false
-        end,
-        on_batch_end = function(aborted, results)
-            self:_finalize(aborted)
         end
-    })
+
+        if should_abort and self.channel then
+            self.channel:clearPending("cbz_aborted")
+        end
+        remaining = remaining - 1
+        if remaining <= 0 then
+            self:_finalize(self.aborted)
+        end
+    end
+
+    for index, item in ipairs(self.images) do
+        local task = self.channel:submit(function()
+            if type(item) ~= "table" then error("invalid item", 0) end
+            if item.data ~= nil then return item.data end
+            local url = item.url
+            if type(url) ~= "string" or url == "" then error("missing url", 0) end
+            local data = downimg(url, item)
+            if type(data) ~= "string" or #data == 0 then error("empty image data", 0) end
+            return data
+        end, {
+            engine = "process",
+            result_codec = "buffer",
+            timeout = item_timeout,
+        })
+        task:on("start", function()
+            if self.params.on_item_start then
+                pcall(self.params.on_item_start, index, item, (task.retry and task.retry.current) or 0)
+            end
+        end)
+        task:on("done", function(ok, res)
+            handle_item_end(index, item, ok, res, (task.retry and task.retry.current) or 0)
+        end)
+    end
     return true
 end
 
 function M:cancel()
     if self.finished then return false end
     self.aborted = true
+    if self._async_task and not self._async_task:is_done() then
+        self._async_task:cancel("cbz_cancelled")
+    end
     if self.channel then
-        self.channel:clearTasks()
+        self.channel:clearPending("cbz_cancelled")
     end
     return true
 end
@@ -299,6 +323,11 @@ function M.from_urls(filePath, img_sources, check_running_callback, opts)
 
     local t_cbz_start = Probe.start("Chapter", "CBZ打包", desc, string.format("(%dP, workers=%d)", total_items, max_workers))
 
+    if util.fileExists(filePath) then
+        Probe.fail("Chapter", "CBZ目标文件已存在", desc, t_cbz_start, "exist target file")
+        error('exist target file, cancelled')
+    end
+
     local cbz_path_tmp = filePath .. '.downloading'
     if util.fileExists(cbz_path_tmp) then
         if type(check_running_callback) == "function" and check_running_callback() then
@@ -329,9 +358,26 @@ function M.from_urls(filePath, img_sources, check_running_callback, opts)
         error("CreateCBZ write mimetype err: " .. tostring(mimetype_err))
     end
 
-    local downloaded_entries = {}
     local succeeded = 0
+    local completed = 0
+    local failed = 0
     local strict = (opts.allow_failed == false)
+    local max_retries = math.max(0, math.floor(tonumber(opts.max_retries) or 0))
+    local ok_copas, copas = pcall(require, "Legado.vendor.copas")
+    local function is_cancelled()
+        if opts.ctx and opts.ctx.is_cancelled and opts.ctx.is_cancelled() then
+            return true
+        end
+        return type(check_running_callback) == "function" and check_running_callback() == true
+    end
+    local function sleep_backoff(sec)
+        if ok_copas and copas.running and coroutine.running() then
+            copas.sleep(sec)
+        else
+            local ok_sock, sock = pcall(require, "socket")
+            if ok_sock and sock and sock.sleep then sock.sleep(sec) end
+        end
+    end
     local function abort(msg)
         pcall(writer.close, writer)
         if util.fileExists(cbz_path_tmp) then util.removeFile(cbz_path_tmp) end
@@ -340,8 +386,8 @@ function M.from_urls(filePath, img_sources, check_running_callback, opts)
     end
 
     local function download_one(i, img_src)
-        if type(check_running_callback) == "function" and check_running_callback() then
-            abort("Other threads downloading, cancelled")
+        if is_cancelled() then
+            error("Other threads downloading, cancelled")
         end
         local t_img_start = H.timestamp()
         local url = img_src
@@ -351,16 +397,26 @@ function M.from_urls(filePath, img_sources, check_running_callback, opts)
             custom_name = img_src.name
         end
         if type(url) ~= "string" or url == "" then
-            if strict then abort(string.format("CreateCBZ invalid url at index %d", i)) end
+            if strict then error(string.format("CreateCBZ invalid url at index %d", i)) end
             logger.warn("CreateCBZ: invalid url at index", i)
             return false
         end
-        local imgdata, img_extension = ImageUtil.download_image(url, {
-            timeout = opts.timeout,
-            headers = opts.headers,
-        })
+        local imgdata, img_extension
+        for attempt = 0, max_retries do
+            if is_cancelled() then
+                error("Other threads downloading, cancelled")
+            end
+            imgdata, img_extension = ImageUtil.download_image(url, {
+                timeout = opts.timeout,
+                headers = opts.headers,
+            })
+            if imgdata then break end
+            if attempt < max_retries then
+                sleep_backoff(0.5 * (1.5 ^ attempt))
+            end
+        end
         if not imgdata then
-            if strict then abort(string.format("CreateCBZ download err: %s", tostring(img_extension))) end
+            if strict then error(string.format("CreateCBZ download err: %s", tostring(img_extension))) end
             logger.dbg('CreateCBZ download err:', url, tostring(img_extension))
             Probe.retry("Chapter", "图片下载跳过", string.format("%d.img", i), t_img_start, string.format("原因: %s [进度 %d/%d]", tostring(img_extension), i, total_items))
             return false
@@ -373,75 +429,75 @@ function M.from_urls(filePath, img_sources, check_running_callback, opts)
             img_name = string.format("%d.%s", i, img_extension)
         end
         if not valid_entry_name(img_name) then
-            if strict then abort("CreateCBZ invalid zip entry name: " .. img_name) end
+            if strict then error("CreateCBZ invalid zip entry name: " .. img_name) end
             logger.warn("CreateCBZ: invalid entry name skipped:", img_name)
             return false
         end
 
-        downloaded_entries[i] = {
+        return {
             name = img_name,
             data = imgdata,
             t_start = t_img_start,
         }
-        return true
     end
 
-    local ok_copas, copas = pcall(require, "Legado.vendor.copas")
-    if ok_copas and copas and max_workers > 1 and total_items > 1 then
-        local next_idx = 1
-        local active_workers = max_workers
-        local has_aborted = false
-        local abort_err = nil
-
-        for w = 1, max_workers do
-            copas.addnamedthread(string.format("cbz_worker_%d", w), function()
-                while not has_aborted do
-                    local cur_i = next_idx
-                    next_idx = next_idx + 1
-                    if cur_i > total_items then break end
-
-                    local ok, res = pcall(download_one, cur_i, img_sources[cur_i])
-                    if not ok then
-                        has_aborted = true
-                        abort_err = res
-                        break
-                    end
-                end
-                active_workers = active_workers - 1
-            end)
+    local function write_one(entry)
+        completed = completed + 1
+        if not entry then
+            failed = failed + 1
+            if type(opts.on_progress) == "function" then pcall(opts.on_progress, completed, total_items) end
+            return
         end
-
-        while active_workers > 0 and not has_aborted do
-            copas.step(0.02)
+        local add_ok, add_err = writer:add(entry.name, entry.data, true)
+        if not add_ok then
+            error(string.format("CreateCBZ zip add err: %s (%s)", entry.name, tostring(add_err)))
         end
-
-        if has_aborted then
-            abort(tostring(abort_err or "copas worker aborted"))
-        end
-    else
-        for i, img_src in ipairs(img_sources) do
-            download_one(i, img_src)
-        end
+        succeeded = succeeded + 1
+        if type(opts.on_progress) == "function" then pcall(opts.on_progress, completed, total_items) end
+        Probe.done("Chapter", "图片落盘", entry.name, entry.t_start, "200 OK", Probe.format_bytes(#entry.data), string.format("进度 %d/%d", succeeded, total_items))
     end
 
-    for i = 1, total_items do
-        local entry = downloaded_entries[i]
-        if entry and entry.data then
-            local add_ok, add_err = writer:add(entry.name, entry.data, true)
-            if not add_ok then
-                if strict then abort(string.format("CreateCBZ zip add err: %s (%s)", entry.name, tostring(add_err))) end
-                logger.warn("CreateCBZ: zip add failed, skipped:", entry.name, add_err)
-            else
-                succeeded = succeeded + 1
-                Probe.done("Chapter", "图片落盘", entry.name, entry.t_start, "200 OK", Probe.format_bytes(#entry.data), string.format("进度 %d/%d", succeeded, total_items))
+    local threads = {}
+    local ok, err = pcall(function()
+        if not ok_copas or max_workers == 1 or total_items == 1 then
+            for i, src in ipairs(img_sources) do write_one(download_one(i, src)) end
+            return
+        end
+
+        local in_copas = copas.running and coroutine.running() ~= nil
+        local waiter = in_copas and coroutine.running() or nil
+        local ready, next_page, failure = {}, 1, nil
+        local function fetch(i)
+            local success, entry = pcall(download_one, i, img_sources[i])
+            if success then ready[i] = entry else failure = tostring(entry) end
+            if waiter then copas.wakeup(waiter) end
+        end
+        for i = 1, total_items do
+            while next_page <= total_items and next_page < i + max_workers do
+                threads[next_page] = copas.addnamedthread("cbz_page_" .. next_page, fetch, next_page)
+                next_page = next_page + 1
             end
+            while ready[i] == nil and not failure do
+                if is_cancelled() then
+                    failure = "Other threads downloading, cancelled"
+                    break
+                end
+                if in_copas then copas.sleep(0.05) else copas.step(0.2) end
+            end
+            if failure then error(failure) end
+            write_one(ready[i])
+            ready[i], threads[i] = nil, nil
         end
+    end)
+    if not ok then
+        for _, thread in pairs(threads) do copas.removethread(thread) end
+        abort(tostring(err))
     end
 
     if succeeded > 0 then
         local comic_ok, comic_err = writer:add("ComicInfo.xml", ZipUtil.createComicInfo(opts.comic_info, succeeded), true)
         if not comic_ok then
-            logger.warn("CreateCBZ: ComicInfo.xml add failed:", tostring(comic_err))
+            abort("CreateCBZ: ComicInfo.xml add failed: " .. tostring(comic_err))
         end
     end
     local close_ok, close_err = writer:close()
@@ -469,11 +525,19 @@ function M.from_urls(filePath, img_sources, check_running_callback, opts)
 
     local cbz_sz = FS.getFileSize(filePath)
     Probe.done("Chapter", "CBZ完成", desc, t_cbz_start, "200 OK", Probe.format_bytes(cbz_sz), string.format("%d/%dP", succeeded, total_items))
-    return filePath
+    return filePath, {
+        total = total_items,
+        completed = completed,
+        succeeded = succeeded,
+        failed = failed,
+    }
 end
 
 function M:from_urls_async(params)
     if type(params) ~= "table" then return nil, "missing params" end
+    if self.channel or self.writer or self._async_task then
+        return nil, "CBZ writer is already running"
+    end
     local filePath = params.output
     local img_sources = params.images
     local opts = params.opts or {}
@@ -482,7 +546,7 @@ function M:from_urls_async(params)
     if type(filePath) ~= "string" or filePath == "" then return nil, "missing output" end
     if type(img_sources) ~= "table" or #img_sources == 0 then return nil, "missing images" end
 
-    local items = { { name = "mimetype", data = "application/vnd.comicbook+zip" } }
+    local valid_sources = {}
     local strict = (opts.allow_failed == false)
     for i, src in ipairs(img_sources) do
         local url = src
@@ -495,88 +559,109 @@ function M:from_urls_async(params)
             if strict then return nil, string.format("invalid image url at index %d", i) end
             logger.warn("from_urls_async: invalid url at index", i)
         else
-            local ext = ImageUtil.get_url_extension(url)
-            if ext == "" then ext = "png" end
-            local name = custom_name
-            if not (name and name ~= "") then
-                name = string.format("%d.%s", i, ext)
-            end
+            local name = (custom_name and custom_name ~= "") and custom_name or string.format("%d.img", i)
             if not valid_entry_name(name) then
                 if strict then return nil, "invalid zip entry name: " .. name end
                 logger.warn("from_urls_async: invalid entry name skipped:", name)
             else
-                table.insert(items, { name = name, url = url })
+                table.insert(valid_sources, custom_name and { url = url, name = custom_name } or url)
             end
         end
     end
-    if #items <= 1 then return nil, "no valid image urls" end
+    if #valid_sources == 0 then return nil, "no valid image urls" end
 
-    local cbz_path_tmp = filePath .. '.downloading'
-    if util.fileExists(cbz_path_tmp) then
-        util.removeFile(cbz_path_tmp)
-    end
+    self.output = filePath
+    self.total = #valid_sources + 1
+    self.completed = 0
+    self.succeeded = 0
+    self.failed = 0
+    self.aborted = false
+    self.finished = false
 
-    local image_succeeded = 0
-    local ok, err = self:start({
-        output = cbz_path_tmp,
-        images = items,
-        downimg = function(url, item)
-            local data = ImageUtil.download_image(url, {
-                timeout = opts.timeout,
-                headers = opts.headers,
-            })
-            return data
-        end,
-        max_workers = opts.max_workers,
-        max_retries = opts.max_retries,
-        timeout = opts.timeout,
-        allow_failed = (opts.allow_failed ~= false),
-        keep_partial = true,
-        check_running = params.check_running,
-        finalize_callback = function(result)
-            if result.aborted or image_succeeded <= 0 then
-                return nil
-            end
-            return { { name = "ComicInfo.xml", data = ZipUtil.createComicInfo(opts.comic_info, image_succeeded), no_compression = true } }
-        end,
-        on_progress = function(completed, total, index, item, ok, err_msg, retries)
-            if ok and item and item.name ~= "mimetype" then
-                image_succeeded = image_succeeded + 1
-            end
-            if type(params.on_progress) == "function" then
-                pcall(params.on_progress, completed, total, index, item, ok, err_msg, retries)
-            end
-        end,
-        on_finish = function(aborted, result)
-            local success = (result and not aborted and result.success and image_succeeded > 0)
-            if success and util.fileExists(cbz_path_tmp) then
-                if util.fileExists(filePath) then
-                    util.removeFile(cbz_path_tmp)
-                    success = false
-                else
-                    local ok_rename, rename_err = os.rename(cbz_path_tmp, filePath)
-                    if not ok_rename then
-                        logger.err("from_urls_async: rename failed:", tostring(rename_err))
-                        util.removeFile(cbz_path_tmp)
-                        success = false
-                    end
+    local max_workers = math.max(1, math.floor(tonumber(opts.max_workers) or 4))
+    local max_retries = math.max(0, math.floor(tonumber(opts.max_retries) or 2))
+    local item_timeout = tonumber(opts.timeout)
+    local total_timeout = item_timeout
+        and math.max(120, item_timeout * math.max(2, math.ceil(#valid_sources / max_workers)))
+        or 1200
+
+    self.channel_name = params.channel_name or ("cbz_writer_" .. tostring(self))
+    self.channel = TaskQueue.channel(self.channel_name, { max_workers = 1 })
+
+    local task = self.channel:submit(function(ctx)
+        local _, stats = M.from_urls(filePath, valid_sources, nil, {
+            max_workers = max_workers,
+            max_retries = max_retries,
+            timeout = item_timeout,
+            headers = opts.headers,
+            allow_failed = (opts.allow_failed ~= false),
+            comic_info = opts.comic_info,
+            chapter_desc = opts.chapter_desc,
+            ctx = ctx,
+            on_progress = function(done, total)
+                if ctx and ctx.progress then
+                    ctx.progress(done / math.max(1, total), tostring(done))
                 end
-            elseif util.fileExists(cbz_path_tmp) then
-                util.removeFile(cbz_path_tmp)
-            end
-            if type(on_finish) == "function" then
-                pcall(on_finish, not success, {
-                    output = filePath,
-                    success = success,
-                    total = result and result.total,
-                    completed = result and result.completed,
-                    succeeded = result and result.succeeded,
-                    failed = result and result.failed,
-                })
-            end
-        end,
+            end,
+        })
+        return stats
+    end, {
+        engine = "process",
+        timeout = total_timeout,
     })
-    return ok, err
+    self._async_task = task
+
+    task:on("progress", function(ratio, msg)
+        if self.finished then return end
+        if type(params.check_running) == "function" and params.check_running() then
+            self:cancel()
+            return
+        end
+        local done = tonumber(msg) or math.floor((tonumber(ratio) or 0) * #valid_sources + 0.5)
+        self.completed = math.min(self.total, done + 1)
+        if type(params.on_progress) == "function" then
+            pcall(params.on_progress, self.completed, self.total)
+        end
+    end)
+
+    task:on("done", function(ok, res)
+        if self.finished then return end
+        self.finished = true
+        self._async_task = nil
+
+        local success = (ok == true and type(res) == "table" and not self.aborted and (res.succeeded or 0) > 0)
+        if success then
+            self.completed = (res.completed or #valid_sources) + 1
+            self.succeeded = (res.succeeded or 0) + 1
+            self.failed = res.failed or 0
+        elseif type(res) == "table" then
+            self.completed = (res.completed or self.completed)
+            self.succeeded = (res.succeeded or 0)
+            self.failed = (res.failed or self.failed)
+        end
+
+        if self.channel then
+            local channel_name = self.channel_name
+            self.channel = nil
+            self.channel_name = nil
+            if channel_name then
+                pcall(TaskQueue.destroyChannel, channel_name)
+            end
+        end
+
+        if type(on_finish) == "function" then
+            pcall(on_finish, not success, {
+                output = filePath,
+                success = success,
+                total = self.total,
+                completed = self.completed,
+                succeeded = self.succeeded,
+                failed = self.failed,
+            })
+        end
+    end)
+
+    return true
 end
 
 return M

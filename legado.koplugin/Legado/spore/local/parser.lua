@@ -25,8 +25,8 @@ local Reader = {
     _json = nil,
     _loaded_path = nil,
     _library_validation = nil,
-    MIN_EXTENSION_VERSION = "1.1.6",
-    PINNED_EXTENSION_VERSION = "1.1.6",
+    MIN_EXTENSION_VERSION = "1.1.7",
+    PINNED_EXTENSION_VERSION = "1.1.7",
 }
 
 local function is_android_platform()
@@ -261,8 +261,7 @@ function Reader.check_version()
         and Reader.compare_versions(ver, Reader.PINNED_EXTENSION_VERSION) <= 0, ver
 end
 
-local ok_rjson, rjson = pcall(require, "rapidjson")
-Reader._json = (ok_rjson and rjson) or require("json")
+Reader._json = require("Legado.Helper.Json")
 
 function Reader.init_device_id()
     if Reader._device_id then return Reader._device_id end

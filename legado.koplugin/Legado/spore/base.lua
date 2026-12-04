@@ -10,6 +10,7 @@ local Env = require("Legado.Helper.Env")
 local load_script = require("Legado.Helper.Loader").load_script
 local errHandler = require("Legado.Helper.Error")
 local Probe = require("Legado.Helper.Probe")
+local CopasRuntime = require("Legado.Helper.CopasRuntime")
 
 local M = {
     name = "base",
@@ -87,12 +88,15 @@ function M:init()
     self.client = Spore.new_from_lua(_spec, { base_url = self.settings.server_address .. '/' })
     self._need_login = H.is_func(self.client.login) and (self.settings.reader3_un or "") ~= ""
 
+    self._middlewares_auth = nil
+    self._co_timeouts = setmetatable({}, { __mode = "k" })
     if self._need_login then
         self.tokenManager = AuthToken:new(self:getTokenKey())
         package.loaded["Spore.Middleware.Legado3Auth"] = require("Legado.spore.Middleware.Legado3Auth")
     end
     package.loaded["Spore.Middleware.FixJSON"] = require("Legado.spore.Middleware.FixJSON")
     package.loaded["Spore.Middleware.Format.UrlEncoded"] = require("Legado.spore.Middleware.Format.UrlEncoded")
+    package.loaded["Spore.Middleware.CopasHTTP"] = require("Legado.spore.Middleware.CopasHTTP")
 end
 
 function M:getTokenKey()
@@ -134,8 +138,13 @@ function M:ensureLogin()
 end
 
 function M:resetAndEnableMiddlewares(includeAuth)
+    local auth_flag = includeAuth == true
+    if self._middlewares_auth == auth_flag then
+        return
+    end
+    self._middlewares_auth = auth_flag
     self.client:reset_middlewares()
-    if includeAuth and self._need_login == true then
+    if auth_flag and self._need_login == true then
         self.client:enable("Legado3Auth", { app = self })
     end
     self.client:enable("Format.UrlEncoded")
@@ -144,6 +153,7 @@ function M:resetAndEnableMiddlewares(includeAuth)
     self.client:enable("UserAgent", {
         useragent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     })
+    self.client:enable("CopasHTTP", { app = self })
 end
 
 function M:handleResponse(requestFunc, callback, opts, logName, isRetry)
@@ -166,11 +176,24 @@ function M:handleResponse(requestFunc, callback, opts, logName, isRetry)
 
     self:resetAndEnableMiddlewares(true)
 
-    socketutil:set_timeout(timeouts[1], timeouts[2])
+    local in_copas = CopasRuntime.is_copas()
+    local co = in_copas and coroutine.running() or nil
+    if in_copas then
+        if not self._co_timeouts then
+            self._co_timeouts = setmetatable({}, { __mode = "k" })
+        end
+        if co then self._co_timeouts[co] = timeouts end
+    else
+        socketutil:set_timeout(timeouts[1], timeouts[2])
+    end
     local spore_probe_token = Probe.spore_enter(logName)
     local status, res = errHandler.pcall(requestFunc)
     Probe.spore_leave(spore_probe_token, status and "return" or "error")
-    socketutil:reset_timeout()
+    if in_copas then
+        if co and self._co_timeouts then self._co_timeouts[co] = nil end
+    else
+        socketutil:reset_timeout()
+    end
 
     if not (status and H.is_tbl(res) and H.is_tbl(res.body)) then
         local err_msg = errHandler.map_message(res)
@@ -220,20 +243,20 @@ function M:unimplementedMethod(methodName, callback, custom_msg)
 end
 
 local BOOK_FIELD_ALIASES = {
-    name            = { "name", "bookName", "book_name", "title" },
-    bookUrl         = { "bookUrl", "bookURL", "book_url", "url", "bookUrlNew" },
-    author          = { "author", "authors", "authorName", "author_name" },
-    origin          = { "origin", "sourceUrl", "source_url", "bookSourceUrl", "from" },
-    originName      = { "originName", "origin_name", "sourceName", "source_name", "bookSourceName" },
-    intro           = { "intro", "description", "desc", "summary", "introText" },
-    coverUrl        = { "coverUrl", "coverURL", "cover_url", "cover", "img", "picUrl", "thumbnail" },
-    wordCount       = { "wordCount", "word_count", "words", "totalWords" },
-    kind            = { "kind", "category", "typeName", "bookType", "class" },
+    name = { "name", "bookName", "book_name", "title" },
+    bookUrl = { "bookUrl", "bookURL", "book_url", "url", "bookUrlNew" },
+    author = { "author", "authors", "authorName", "author_name" },
+    origin = { "origin", "sourceUrl", "source_url", "bookSourceUrl", "from" },
+    originName = { "originName", "origin_name", "sourceName", "source_name", "bookSourceName" },
+    intro = { "intro", "description", "desc", "summary", "introText" },
+    coverUrl = { "coverUrl", "coverURL", "cover_url", "cover", "img", "picUrl", "thumbnail" },
+    wordCount = { "wordCount", "word_count", "words", "totalWords" },
+    kind = { "kind", "category", "typeName", "bookType", "class" },
     totalChapterNum = { "totalChapterNum", "total_chapter_num", "chapterCount", "totalChapters" },
-    lastChapter     = { "lastChapter", "last_chapter", "latestChapter", "newChapter" },
-    updateTime      = { "updateTime", "update_time", "updatedAt", "lastUpdateTime", "lastUpdate" },
-    status          = { "status", "bookStatus", "serializeStatus" },
-    btype           = { "btype", "bookTypeId", "type" },
+    lastChapter = { "lastChapter", "last_chapter", "latestChapter", "newChapter" },
+    updateTime = { "updateTime", "update_time", "updatedAt", "lastUpdateTime", "lastUpdate" },
+    status = { "status", "bookStatus", "serializeStatus" },
+    btype = { "btype", "bookTypeId", "type" },
 }
 
 function M:_norm_book_fields(book)
@@ -319,17 +342,17 @@ function M:_norm_book(raw)
 end
 
 local NORM_MAP = {
-    searchBookMulti          = "_norm_paged",
-    getAvailableBookSource   = "_norm_paged_raw",
-    exploreBook              = "_norm_book_list",
-    searchBookSingle         = "_norm_book_list",
-    getBookshelf             = "_norm_book_list",
+    searchBookMulti = "_norm_paged",
+    getAvailableBookSource = "_norm_paged_raw",
+    exploreBook = "_norm_book_list",
+    searchBookSingle = "_norm_book_list",
+    getBookshelf = "_norm_book_list",
     getBookSourcesExploreUrl = "_norm_explore",
-    getBookContent           = "_norm_content",
-    refreshBookContent       = "_norm_content",
-    autoChangeBookSource     = "_norm_book",
-    changeBookSource         = "_norm_book",
-    saveBook                 = "_norm_book",
+    getBookContent = "_norm_content",
+    refreshBookContent = "_norm_content",
+    autoChangeBookSource = "_norm_book",
+    changeBookSource = "_norm_book",
+    saveBook = "_norm_book",
 }
 
 function M:_normalize_output(logName, data)

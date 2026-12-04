@@ -63,27 +63,8 @@ if _VERSION=="Lua 5.1" and not jit then     -- obsolete: only for Lua 5.1 compat
   coroutine_running = require("Legado.vendor.coxpcall").running
 end
 
--- 仅恢复协程安全的 socket.protect（Lua 实现）：copas.http/ftp 的 request 用 protect 包装，
--- 原始 luasocket 的 protect 是 C 实现，会在 copas yield 时触发 "yield across C-call boundary"。
--- 不重定义 socket.newtry/try（它们的 err_mt intermediate table 会污染 socket.http 错误路径——
--- 真实 bug：getBookshelf "Copas 'try' error intermediate table"）。
-do
-  local function statusHandler(status, ...)
-    if status then return ... end
-    local err = (...)
-    if type(err) == "table" and getmetatable(err) == nil then
-      return nil, err
-    else
-      error(err)
-    end
-  end
-
-  function socket.protect(func)
-    return function (...)
-            return statusHandler(pcall(func, ...))
-          end
-  end
-end
+-- 不覆写全局 socket.protect/newtry/try，避免污染 KOReader 的 LuaSocket 行为；
+-- 协程安全的私有实现定义在下方 copas.protect / copas.newtry / copas.try 中。
 
 
 
@@ -121,9 +102,50 @@ copas.autoclose = true
 
 -- indicator for the loop running
 copas.running = false
+copas._active_threads = setmetatable({}, { __mode = "k" })
 
 -- gettime method from either LuaSocket or LuaSystem: time in (fractional) seconds, since epoch.
 copas.gettime = gettime
+
+-- 协程安全的私有 protect/newtry/try（Lua 实现）：
+-- 供 copas.http / copas.ftp 使用，避免原版 LuaSocket C 实现在 yield 时触发
+-- "yield across C-call boundary"，同时对全局 socket 表零副作用。
+do
+  local err_mt = { __tostring = function(self) return tostring(self[1]) end }
+
+  local function statusHandler(status, ...)
+    if status then return ... end
+    local err = (...)
+    if type(err) == "table" then
+      local mt = getmetatable(err)
+      if mt == err_mt or (mt == nil and err[1] ~= nil) then
+        return nil, err[1]
+      end
+    end
+    error(err)
+  end
+
+  function copas.protect(func)
+    return function(...)
+      return statusHandler(pcall(func, ...))
+    end
+  end
+
+  function copas.newtry(finalizer)
+    return function(...)
+      local status = (...)
+      if not status then
+        if finalizer then
+          pcall(finalizer)
+        end
+        error(setmetatable({ (select(2, ...)) }, err_mt), 0)
+      end
+      return ...
+    end
+  end
+
+  copas.try = copas.newtry()
+end
 
 -------------------------------------------------------------------------------
 -- Object names, to track names of thread/coroutines and sockets
@@ -198,8 +220,9 @@ local function newsocketset()
 
     -- Clears and returns the coroutine waiting on the socket read/write operation, or nil if
     -- none is waiting.
-    function set:release(skt)
+    function set:release(skt, expected)
       local co = waiters[skt]
+      if expected and co ~= expected then return nil end
       waiters[skt] = nil
       return co
     end
@@ -398,6 +421,12 @@ end
 local useSocketTimeoutErrors = setmetatable({},{ __mode = "k" })
 
 
+local interrupted = setmetatable({}, { __mode = "k" })
+
+local function socket_interrupted()
+  return interrupted[coroutine_running()]
+end
+
 -- sto = socket-time-out
 local sto_timeout, sto_timed_out, sto_change_queue, sto_error do
 
@@ -408,6 +437,7 @@ local sto_timeout, sto_timed_out, sto_change_queue, sto_error do
 
   -- The callback called when a socket timeout occurs.
   local function socket_callback(co)
+    if interrupted[co] then return end
     local skt = socket_register[co]
     local queue = operation_register[co]
 
@@ -477,6 +507,17 @@ local sto_timeout, sto_timed_out, sto_change_queue, sto_error do
   end
 
 
+  -- Wake only the suspended owner. It must unwind before closing TLS.
+  function copas.interruptsocket(co)
+    interrupted[co] = true
+    local skt = socket_register[co]
+    local queue = operation_register[co] == "read" and _reading or _writing
+    if skt and queue:release(skt, co) then
+      queue:remove(skt)
+      _resumable:push(co)
+    end
+  end
+
   -- only in case of testing export some internals
   if _G._TEST then
     copas._socket_register = socket_register
@@ -496,12 +537,14 @@ end
 -- @return nil + error if another coroutine is already waiting on this
 -- socket (a bug in the caller, not a Copas failure).
 local function wait_on(queue, skt)
+  if socket_interrupted() then return nil, "cancelled" end
   local claimed, err = queue:claim(skt, coroutine_running())
   if not claimed then
     return nil, err
   end
   queue:insert(skt)
   coroutine_yield(skt, queue)
+  if socket_interrupted() then return nil, "cancelled" end
   return true
 end
 
@@ -614,12 +657,9 @@ function copas.receive(client, pattern, part)
       copas.pause()
     end
 
-    if s then
-      current_log[client] = nil
-      sto_timeout()
-      return s, err, part
+    if socket_interrupted() then s, err = nil, "cancelled" end
 
-    elseif not _isSocketTimeout[err] then
+    if s or not _isSocketTimeout[err] then
       current_log[client] = nil
       sto_timeout()
       return s, err, part
@@ -715,12 +755,9 @@ function copas.receivepartial(client, pattern, part)
       copas.pause()
     end
 
-    if s or (type(part) == "string" and #part > orig_size) then
-      current_log[client] = nil
-      sto_timeout()
-      return s, err, part
+    if socket_interrupted() then s, err = nil, "cancelled" end
 
-    elseif not _isSocketTimeout[err] then
+    if s or (type(part) == "string" and #part > orig_size) or not _isSocketTimeout[err] then
       current_log[client] = nil
       sto_timeout()
       return s, err, part
@@ -772,12 +809,9 @@ function copas.send(client, data, from, to)
       copas.pause()
     end
 
-    if s then
-      current_log[client] = nil
-      sto_timeout()
-      return s, err, lastIndex
+    if socket_interrupted() then s, err = nil, "cancelled" end
 
-    elseif not _isSocketTimeout[err] then
+    if s or not _isSocketTimeout[err] then
       current_log[client] = nil
       sto_timeout()
       return s, err, lastIndex
@@ -817,6 +851,7 @@ end
 
 -- waits until connection is completed
 function copas.connect(skt, host, port)
+  if socket_interrupted() then return nil, "cancelled" end
   skt:settimeout(0)
   local ret, err, tried_more_than_once
   sto_timeout(skt, "write", true)
@@ -963,6 +998,7 @@ end
 -- @param wrap_params Table with ssl parameters
 -- @return wrapped ssl socket, or throws an error
 function copas.dohandshake(skt, wrap_params)
+  if socket_interrupted() then return nil, "cancelled" end
   ssl = ssl or require("ssl")
 
   local nskt = ssl_wrap(skt, wrap_params)
@@ -1000,6 +1036,10 @@ function copas.dohandshake(skt, wrap_params)
     local ok, werr = wait_on(queue, nskt)
     if not ok then
       sto_timeout()
+      if werr == "cancelled" then
+        if nskt ~= skt then nskt:close() end
+        return nil, werr
+      end
       error("TLS/SSL handshake failed: " .. tostring(werr))
     end
   until false
@@ -1123,8 +1163,11 @@ local _skt_mt_tcp = {
         end,
 
         dohandshake = function(self, wrap_params)
-          -- copas.dohandshake() either returns the wrapped ssl socket, or throws
-          self.socket = copas.dohandshake(self.socket, wrap_params or self.ssl_params.wrap)
+          if socket_interrupted() then return nil, "cancelled" end
+          -- Keep ownership even when the handshake fails before it returns.
+          self.socket = ssl_wrap(self.socket, wrap_params or self.ssl_params.wrap)
+          local skt, err = copas.dohandshake(self.socket)
+          if not skt then return nil, err end
           return self
         end,
 
@@ -1439,6 +1482,7 @@ function copas.addnamedthread(name, handler, ...)
     copas.pause()
     return handler(...)
   end)
+  copas._active_threads[thread] = true
   if name then
     object_names[thread] = name
   end

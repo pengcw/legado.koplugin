@@ -26,6 +26,11 @@ local function start(resource, output_dir)
     end
     local temp = temporaryPath(output_dir)
     download_active = true
+    local cancelled = false
+    local function cleanup()
+        os.remove(temp)
+        download_active = false
+    end
     local ok, err = pcall(Progress.loading, {
         text = "下载资源…",
         dismissable = true,
@@ -35,16 +40,21 @@ local function start(resource, output_dir)
                 { name = resource.name, downloadUrls = resource.url },
                 { data = { header = resource.headers } }, resource)
             if not checked then return { type = "ERROR", message = message } end
-            local path
-            path, message = BookUtil.downloadResource(checked, temp, output_dir)
-            return { type = path and "SUCCESS" or "ERROR", body = path, message = message }
+            local filename
+            filename, message = require("Legado.spore.file_download").stageResource(checked, temp)
+            return { type = filename and "SUCCESS" or "ERROR", body = filename, message = message }
         end,
-        on_cancel = function(pid)
-            if pid then pcall(require("ffi/util").terminateSubProcess, pid) end
+        on_cancel = function(task)
+            cancelled = true
+            task:on("done", cleanup)
         end,
         callback = function(ok, response)
-            download_active = false
-            os.remove(temp)
+            if cancelled then return end
+            if ok and type(response) == "table" and response.type == "SUCCESS" then
+                local path, message = require("Legado.spore.file_download").publishResource(temp, output_dir, response.body)
+                response = { type = path and "SUCCESS" or "ERROR", body = path, message = message }
+            end
+            cleanup()
             if not ok then
                 if response ~= "cancelled" then MessageBox:error("下载任务失败") end
                 return
@@ -86,8 +96,7 @@ local function start(resource, output_dir)
         end,
     })
     if not ok then
-        download_active = false
-        os.remove(temp)
+        cleanup()
         MessageBox:error("下载任务启动失败：", tostring(err))
     end
 end
@@ -260,6 +269,7 @@ function M.showResources(ui)
             return true
         end,
     }
+    require("Legado.Helper.DPadFocus").bindRightHoldOrMove(menu)
     UIManager:show(menu)
 end
 

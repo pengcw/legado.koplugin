@@ -7,14 +7,40 @@ local BaseSpec = require("Legado.spore.base")
 local Probe = require("Legado.Helper.Probe")
 
 local M = BaseSpec:extend{
-  name = "reader3",
+    name = "reader3",
     uses_local_text_transform = true,
-  client = nil,
-  settings = nil,
+    client = nil,
+    settings = nil,
 }
 
 function M:init()
     BaseSpec.init(self)
+end
+
+local function buildBookPayload(bookinfo)
+    return {
+        v = os.time(),
+        name = bookinfo.name,
+        author = bookinfo.author or '',
+        bookUrl = bookinfo.bookUrl,
+        origin = bookinfo.origin,
+        originName = bookinfo.originName or '',
+        originOrder = bookinfo.originOrder or 0,
+        durChapterIndex = bookinfo.durChapterIndex or 0,
+        durChapterPos = bookinfo.durChapterPos or 0,
+        durChapterTime = bookinfo.durChapterTime or 0,
+        durChapterTitle = bookinfo.durChapterTitle or '',
+        wordCount = bookinfo.wordCount or '',
+        intro = bookinfo.intro or '',
+        totalChapterNum = bookinfo.totalChapterNum or 0,
+        kind = bookinfo.kind or '',
+        type = bookinfo.type or 0,
+    }
+end
+
+local function getApiRootUrl(self)
+    local server_address = self.settings and self.settings.server_address or ""
+    return server_address:gsub("/reader3$", ""), server_address
 end
 
 function M:reader3Login()
@@ -22,7 +48,7 @@ function M:reader3Login()
     local reader3_pwd = self.settings.reader3_pwd
 
     if not (H.is_str(reader3_un) and H.is_str(reader3_pwd) and
-                    reader3_pwd ~= "" and reader3_un ~= "") then
+            reader3_pwd ~= "" and reader3_un ~= "") then
         return false, '认证信息设置不全'
     end
 
@@ -72,7 +98,7 @@ function M:getBookshelf(callback)
             v = os.time()
         })
     end, callback, {
-      timeouts = {8, 12}
+        timeouts = {8, 12}
     }, 'getBookshelf')
 end
 
@@ -83,121 +109,90 @@ function M:saveBook(bookinfo, callback)
     end
 
     return self:handleResponse(function()
-        return self.client:saveBook({
-
-            v = os.time(),
-            name = bookinfo.name,
-            author = bookinfo.author,
-            bookUrl = bookinfo.bookUrl,
-            origin = bookinfo.origin,
-            originName = bookinfo.originName,
-            originOrder = bookinfo.originOrder or 0,
-            durChapterIndex = bookinfo.durChapterIndex or 0,
-            durChapterPos = bookinfo.durChapterPos or 0,
-            durChapterTime = bookinfo.durChapterTime or 0,
-            durChapterTitle = bookinfo.durChapterTitle or '',
-            wordCount = bookinfo.wordCount or '',
-            intro = bookinfo.intro or '',
-            totalChapterNum = bookinfo.totalChapterNum or 0,
-            kind = bookinfo.kind or '',
-            type = bookinfo.type or 0
-        })
-
+        return self.client:saveBook(buildBookPayload(bookinfo))
     end, callback, {
         timeouts = {10, 12}
     }, 'saveBook')
+end
 
-  end
-
-  function M:deleteBook(bookinfo, callback)
+function M:deleteBook(bookinfo, callback)
     if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.name) and H.is_str(bookinfo.origin) and H.is_str(bookinfo.bookUrl)) then
         return nil, "输入参数错误"
     end
 
     return self:handleResponse(function()
-        return self.client:deleteBook({
-
-            v = os.time(),
-            name = bookinfo.name,
-            author = bookinfo.author,
-            bookUrl = bookinfo.bookUrl,
-            origin = bookinfo.origin,
-            originName = bookinfo.originName,
-            originOrder = bookinfo.originOrder or 0,
-            durChapterIndex = bookinfo.durChapterIndex or 0,
-            durChapterPos = bookinfo.durChapterPos or 0,
-            durChapterTime = bookinfo.durChapterTime or 0,
-            durChapterTitle = bookinfo.durChapterTitle or '',
-            wordCount = bookinfo.wordCount or '',
-            intro = bookinfo.intro or '',
-            totalChapterNum = bookinfo.totalChapterNum or 0,
-            kind = bookinfo.kind or '',
-            type = bookinfo.type or 0
-        })
+        return self.client:deleteBook(buildBookPayload(bookinfo))
     end, callback, {
         timeouts = {6, 8}
     }, 'deleteBook')
-  end
+end
 
-  function M:getChapterList(bookinfo, callback)
-    if not (H.is_tbl(bookinfo) and bookinfo.bookUrl) then
-      return nil, "参数错误"
+function M:getChapterList(bookinfo, callback)
+    if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.bookUrl)) then
+        return nil, "参数错误"
     end
 
-    local bookUrl = bookinfo.bookUrl
-    local refresh = bookinfo.refresh == true and 1 or 0
-    return self:handleResponse(function()
-          return self.client:getChapterList({
-              url = bookUrl,
-              refresh = refresh,
-              v = os.time()
-          })
-    end, callback, {
-      timeouts = {10, 18}
-  }, 'getChapterList')
-  end
-
-  function M:getBookContent(chapter, callback)
-    local bookUrl = chapter.bookUrl
-    local down_chapters_index = chapter.chapters_index
-
-    if not H.is_str(bookUrl) or not H.is_num(down_chapters_index) then
-        return nil, 'getBookContent参数错误'
+    local params = {
+        url = bookinfo.bookUrl,
+        refresh = bookinfo.refresh == true and 1 or 0,
+    }
+    local bookSourceUrl = bookinfo.bookSourceUrl or bookinfo.origin
+    if H.is_str(bookSourceUrl) and bookSourceUrl ~= "" then
+        params.bookSourceUrl = bookSourceUrl
     end
 
     return self:handleResponse(function()
-        return self.client:getBookContent({
-            url = bookUrl,
-            index = down_chapters_index,
-            v = os.time()
-        })
+        params.v = os.time()
+        return self.client:getChapterList(params)
     end, callback, {
-        timeouts = {18, 25}
-    }, 'getBookContent')
-  end
+        timeouts = {10, 18}
+    }, 'getChapterList')
+end
+
+local function fetchBookContent(self, chapter, callback, opts)
+    if not (H.is_tbl(chapter) and H.is_str(chapter.bookUrl) and H.is_num(chapter.chapters_index)) then
+        return nil, opts.err_msg
+    end
+
+    local params = {
+        url = chapter.bookUrl,
+        index = chapter.chapters_index,
+    }
+    if opts.refresh then
+        params.refresh = opts.refresh
+    end
+    local bookSourceUrl = chapter.bookSourceUrl or chapter.origin
+    if H.is_str(bookSourceUrl) and bookSourceUrl ~= "" then
+        params.bookSourceUrl = bookSourceUrl
+    end
+
+    return self:handleResponse(function()
+        params.v = os.time()
+        return self.client:getBookContent(params)
+    end, callback, {
+        timeouts = opts.timeouts
+    }, opts.action)
+end
+
+function M:getBookContent(chapter, callback)
+    return fetchBookContent(self, chapter, callback, {
+        err_msg = 'getBookContent参数错误',
+        timeouts = {18, 25},
+        action = 'getBookContent',
+    })
+end
 
 function M:refreshBookContent(chapter, callback)
-    local bookUrl = chapter.bookUrl
-    local down_chapters_index = chapter.chapters_index
+    return fetchBookContent(self, chapter, callback, {
+        err_msg = '刷新章节出错',
+        refresh = 1,
+        timeouts = {10, 20},
+        action = 'refreshBookContent',
+    })
+end
 
-    if not H.is_str(bookUrl) or not H.is_num(down_chapters_index) then
-        return nil, '刷新章节出错'
-    end
-
-    return self:handleResponse(function()
-        return self.client:getBookContent({
-            url = bookUrl,
-            index = down_chapters_index,
-            refresh = 1,
-            v = os.time()
-        })
-    end, callback, {
-        timeouts = {10, 20}
-    }, 'refreshBookContent')
-  end
-
-  function M:saveBookProgress(chapter, callback)
-    if not (H.is_str(chapter.name) and H.is_str(chapter.bookUrl)) then
+function M:saveBookProgress(chapter, callback)
+    if not (H.is_tbl(chapter) and H.is_str(chapter.name) and H.is_str(chapter.bookUrl) and H.is_num(chapter.chapters_index)) then
         return nil, '参数错误'
     end
     local chapters_index = chapter.chapters_index
@@ -218,10 +213,9 @@ function M:refreshBookContent(chapter, callback)
     end, callback, {
         timeouts = {3, 5}
     }, 'saveBookProgress')
-  end
+end
 
 local function custom_urlEncode(str)
-
     if str == nil then
         return ""
     end
@@ -255,28 +249,22 @@ end
 
 function M:getProxyCoverUrl(coverUrl)
     if not H.is_str(coverUrl) then return coverUrl end
-    local server_address = self.settings.server_address
-
-    local api_root_url = server_address:gsub("/reader3$", "")
+    local api_root_url = getApiRootUrl(self)
     return socket_url.absolute(api_root_url, coverUrl)
 end
 
 function M:getProxyImageUrl(_, img_src)
     local res_img_src = H.is_str(img_src) and tostring(img_src) or ""
-    local server_address = self.settings.server_address
-
     if res_img_src:find("^https?://") then return res_img_src end
-    local api_root_url = server_address:gsub("/reader3$", "")
-    res_img_src = custom_urlEncode(img_src):gsub("^__API_ROOT__", "")
-    res_img_src = socket_url.absolute(api_root_url, res_img_src)
-    return res_img_src
+    local api_root_url = getApiRootUrl(self)
+    res_img_src = custom_urlEncode(res_img_src):gsub("^__API_ROOT__", "")
+    return socket_url.absolute(api_root_url, res_img_src)
 end
 
 function M:getProxyEpubUrl(_, htmlUrl)
     htmlUrl = H.is_str(htmlUrl) and tostring(htmlUrl) or ""
-    local server_address = self.settings['server_address']
+    local api_root_url, server_address = getApiRootUrl(self)
     if server_address:match("/reader3$") and htmlUrl:match("%.x?html$") then
-        local api_root_url = server_address:gsub("/reader3$", "")
         htmlUrl = custom_urlEncode(htmlUrl)
         return socket_url.absolute(api_root_url, htmlUrl)
     else
@@ -358,6 +346,7 @@ function M:exploreBook(options, callback)
             ruleFindUrl = options.ruleFindUrl,
             page = page,
             bookSourceUrl = options.bookSourceUrl,
+            v = os.time(),
         })
     end, callback, {
         timeouts = {18, 30},
@@ -383,6 +372,11 @@ local function fetch_sse_stream_sync(req_url, timeout_sec, ctx, on_event_sync)
     local finish_err = nil
     local result = nil
     local ev_queue = {}
+    local waiter = coroutine.running()
+
+    local function wake_waiter()
+        if waiter then copas.wakeup(waiter) end
+    end
 
     local ok_open, handle = pcall(SSEClientCopas.open, {
         url = req_url,
@@ -396,9 +390,11 @@ local function fetch_sse_stream_sync(req_url, timeout_sec, ctx, on_event_sync)
         end,
         on_event = function(evt_name, data_str)
             ev_queue[#ev_queue + 1] = { evt_name, data_str }
+            wake_waiter()
         end,
         on_close = function(err)
             finish_err = err
+            wake_waiter()
         end,
     })
     if not ok_open then
@@ -439,7 +435,9 @@ local function fetch_sse_stream_sync(req_url, timeout_sec, ctx, on_event_sync)
             handle:cancel()
             break
         end
-        copas.sleep(0.01)
+        if not handle:is_done() and q_head > #ev_queue then
+            copas.sleep(0.1)
+        end
     end
     if not result and not cancelled then
         drain_queue()
@@ -476,21 +474,12 @@ local function fetch_sse_stream_sync(req_url, timeout_sec, ctx, on_event_sync)
     return true
 end
 
-function M:getAvailableBookSource(options, on_finish, on_chunk)
-    if not (H.is_tbl(options) and H.is_str(options.book_url) and options.book_url ~= "") then
-        if H.is_func(on_finish) then on_finish(false, nil, '获取可用书源参数错误') end
-        return function() end
-    end
-
-    local book_url = options.book_url
-    local last_index = (H.is_num(options.last_index) and options.last_index >= 0) and options.last_index or -1
-
+function M:_runSSETask(opts)
     local server_address = self.settings.server_address
     local initial_token = self:ensureTokenManager():get()
-
     local TaskQueue = require("Legado.task.v2")
 
-    local task = TaskQueue.spawn(function(ctx)
+    local task = TaskQueue.run(function(ctx)
         local token = initial_token
         if (not token or token == "") and self._need_login then
             local ok_lg, new_tok = self:reader3Login()
@@ -500,54 +489,31 @@ function M:getAvailableBookSource(options, on_finish, on_chunk)
         end
 
         local function build_req_url(cur_tok)
-            local parts = {
-                "url=" .. util.urlEncode(book_url),
-                "lastIndex=" .. tostring(last_index),
-                "searchSize=30",
-                "bookSourceGroup=",
-                "refresh=0",
-                "concurrentCount=32",
-                "v=" .. tostring(os.time()),
-            }
+            local parts = opts.build_query_parts()
+            table.insert(parts, "v=" .. tostring(os.time()))
             if H.is_str(cur_tok) and cur_tok ~= "" then
                 table.insert(parts, "accessToken=" .. cur_tok)
             end
             local parsed = socket_url.parse(server_address)
-            parsed.path = (parsed.path or ""):gsub("/+$", "") .. "/searchBookSourceSSE"
+            parsed.path = (parsed.path or ""):gsub("/+$", "") .. opts.endpoint
             parsed.query = table.concat(parts, "&")
             return socket_url.build(parsed)
         end
 
-        local all_results = {}
-        local seen_origin = {}
         local server_last_index = nil
         local server_is_end = false
-        local sse_err = nil
+        local JSON = require("json")
 
         local function do_fetch(cur_tok)
             local req_url = build_req_url(cur_tok)
-            local JSON = require("json")
-
-            return fetch_sse_stream_sync(req_url, 120, ctx, function(evt_name, data_str)
+            return fetch_sse_stream_sync(req_url, opts.stream_timeout or 120, ctx, function(evt_name, data_str)
                 if evt_name == "message" then
                     local ok_j, obj = pcall(JSON.decode, data_str)
                     if ok_j and H.is_tbl(obj) then
-                        local chunk = {}
-                        if H.is_tbl(obj.data) then
-                            for _, book in ipairs(obj.data) do
-                                if H.is_tbl(book) and H.is_str(book.origin) and not seen_origin[book.origin] then
-                                    seen_origin[book.origin] = true
-                                    table.insert(all_results, book)
-                                    table.insert(chunk, book)
-                                end
-                            end
-                        end
                         if tonumber(obj.lastIndex) then
                             server_last_index = tonumber(obj.lastIndex)
                         end
-                        if #chunk > 0 then
-                            ctx.emit("chunk", chunk)
-                        end
+                        opts.on_message(obj, ctx)
                     end
                 elseif evt_name == "end" then
                     local ok_e, obj_e = pcall(JSON.decode, data_str)
@@ -566,14 +532,14 @@ function M:getAvailableBookSource(options, on_finish, on_chunk)
                     if H.is_str(msg) and (msg:find("NEED_LOGIN", 1, true) or msg:find("登录", 1, true)) then
                         return "RETRY_LOGIN"
                     end
-                    return msg or "换源搜索失败"
+                    return msg or opts.default_err or "网络请求失败"
                 end
                 return false
             end)
         end
 
         local ok_f, err_f = do_fetch(token)
-        if (not ok_f and err_f and (err_f:find("401") or err_f == "RETRY_LOGIN")) or (err_f == "RETRY_LOGIN") then
+        if not ok_f and err_f and (err_f:find("401") or err_f == "RETRY_LOGIN") then
             if self._need_login then
                 local ok_lg2, new_tok2 = self:reader3Login()
                 if ok_lg2 and H.is_str(new_tok2) then
@@ -583,22 +549,74 @@ function M:getAvailableBookSource(options, on_finish, on_chunk)
         end
 
         if not ok_f and err_f ~= "RETRY_LOGIN" and err_f ~= "已取消" then
-            error({ message = err_f or sse_err or "换源搜索失败" })
+            error({ message = err_f or opts.default_err or "网络请求失败" })
         end
 
-        return {
-            list = all_results,
-            lastIndex = server_is_end and nil or server_last_index,
-            isEnd = server_is_end,
-        }
-    end, { timeout = 125 })
+        return opts.build_result(server_is_end, server_last_index)
+    end, nil, { channel = "search_stream", engine = "copas", timeout = opts.task_timeout or 125 })
 
-    if H.is_func(on_chunk) then
-        task:on("chunk", on_chunk)
+    if H.is_func(opts.on_chunk) then
+        task:on("chunk", opts.on_chunk)
+    end
+    if H.is_func(opts.on_done) then
+        task:on("done", opts.on_done)
     end
 
-    if H.is_func(on_finish) then
-        task:on("done", function(ok, res)
+    return function()
+        if not task:is_done() then
+            task:cancel("已取消")
+        end
+    end
+end
+
+function M:getAvailableBookSource(options, on_finish, on_chunk)
+    if not (H.is_tbl(options) and H.is_str(options.book_url) and options.book_url ~= "") then
+        if H.is_func(on_finish) then on_finish(false, nil, '获取可用书源参数错误') end
+        return function() end
+    end
+
+    local book_url = options.book_url
+    local last_index = (H.is_num(options.last_index) and options.last_index >= 0) and options.last_index or -1
+    local all_results = {}
+    local seen_origin = {}
+
+    return self:_runSSETask({
+        endpoint = "/searchBookSourceSSE",
+        default_err = "换源搜索失败",
+        build_query_parts = function()
+            return {
+                "url=" .. util.urlEncode(book_url),
+                "lastIndex=" .. tostring(last_index),
+                "searchSize=30",
+                "bookSourceGroup=",
+                "refresh=0",
+                "concurrentCount=32",
+            }
+        end,
+        on_message = function(obj, ctx)
+            local chunk = {}
+            if H.is_tbl(obj.data) then
+                for _, book in ipairs(obj.data) do
+                    if H.is_tbl(book) and H.is_str(book.origin) and not seen_origin[book.origin] then
+                        seen_origin[book.origin] = true
+                        table.insert(all_results, book)
+                        table.insert(chunk, book)
+                    end
+                end
+            end
+            if #chunk > 0 then
+                ctx.emit("chunk", chunk)
+            end
+        end,
+        build_result = function(server_is_end, server_last_index)
+            return {
+                list = all_results,
+                lastIndex = server_is_end and nil or server_last_index,
+                isEnd = server_is_end,
+            }
+        end,
+        on_chunk = on_chunk,
+        on_done = H.is_func(on_finish) and function(ok, res)
             if ok then
                 local res_list = (type(res) == "table" and res.list) or {}
                 local last_idx = (type(res) == "table" and res.lastIndex) or nil
@@ -607,14 +625,8 @@ function M:getAvailableBookSource(options, on_finish, on_chunk)
                 local Error = require("Legado.Helper.Error")
                 on_finish(false, nil, Error.extract_message(res))
             end
-        end)
-    end
-
-    return function()
-        if not task:is_done() then
-            task:cancel("已取消")
-        end
-    end
+        end or nil,
+    })
 end
 
 function M:changeBookSource(new_book_source, callback)
@@ -678,6 +690,77 @@ function M:searchBookMulti(options, on_chunk, on_finish)
         return function() end
     end
 
+    local filter_opts = {
+        name = options.name,
+        author = options.author,
+    }
+    local bookutil = require("Legado.spore.bookutil")
+
+    if H.is_tbl(options.book_source_urls) and #options.book_source_urls > 0 then
+        local urls = {}
+        for _, u in ipairs(options.book_source_urls) do
+            if H.is_str(u) and u ~= "" then urls[#urls + 1] = u end
+        end
+        if #urls == 0 then
+            if H.is_func(on_finish) then on_finish(false, "没有启用的书源") end
+            return function() end
+        end
+        local TaskQueue = require("Legado.task.v2")
+        local Error = require("Legado.Helper.Error")
+        local seen_url = {}
+        local fail_count, first_err = 0, nil
+        local finished = false
+        local function finish(success, message)
+            if finished then return end
+            finished = true
+            if H.is_func(on_finish) then on_finish(success, message) end
+        end
+        local batch = TaskQueue.batch(urls, function(url, _, ctx)
+            ctx.throw_if_cancelled()
+            local data, err = self:searchBookSingle({ search_text = search_text, book_source_url = url })
+            if not data then error(err or "搜索失败") end
+            return data
+        end, {
+            engine = "copas",
+            concurrency = 4,
+            timeout = 120,
+            on_item = function(_, ok, data)
+                if finished then return end
+                if not ok then
+                    fail_count = fail_count + 1
+                    first_err = first_err or data
+                    return
+                end
+                if not (H.is_tbl(data) and H.is_func(on_chunk)) then return end
+                local chunk = {}
+                for _, book in ipairs(data) do
+                    if H.is_tbl(book)
+                            and H.is_str(book.name) and book.name ~= ""
+                            and H.is_str(book.bookUrl) and book.bookUrl ~= ""
+                            and not seen_url[book.bookUrl]
+                            and bookutil.filter_search(book, search_text, is_exact_search, filter_opts) then
+                        seen_url[book.bookUrl] = true
+                        chunk[#chunk + 1] = book
+                    end
+                end
+                if #chunk > 0 then on_chunk(chunk) end
+            end,
+            on_finish = function(_, res)
+                if not H.is_tbl(res) then
+                    return finish(false, Error.extract_message(res))
+                end
+                if fail_count == #urls then
+                    return finish(false, Error.extract_message(first_err) or "搜索失败")
+                end
+                finish(true, "没有更多了")
+            end,
+        })
+        return function()
+            if batch then batch:cancel() end
+            finish(false, "已取消")
+        end
+    end
+
     local last_index = (H.is_num(options.last_index) and options.last_index >= 0) and options.last_index or -1
     local is_more_call = last_index >= 0
 
@@ -687,118 +770,41 @@ function M:searchBookMulti(options, on_chunk, on_finish)
     local dedup = self._search_dedup or {}
     self._search_dedup = dedup
 
-    local filter_opts = {
-        name = options.name,
-        author = options.author,
-    }
-
-    local server_address = self.settings.server_address
-    local initial_token = self:ensureTokenManager():get()
-
-    local TaskQueue = require("Legado.task.v2")
-    local task = TaskQueue.spawn(function(ctx)
-        local token = initial_token
-        if (not token or token == "") and self._need_login then
-            local ok_lg, new_tok = self:reader3Login()
-            if ok_lg and H.is_str(new_tok) then
-                token = new_tok
-            end
-        end
-
-        local function build_req_url(cur_tok)
-            local parts = {
+    return self:_runSSETask({
+        endpoint = "/searchBookMultiSSE",
+        default_err = "搜索失败",
+        build_query_parts = function()
+            return {
                 "key=" .. util.urlEncode(search_text),
                 "bookSourceGroup=",
                 "lastIndex=" .. tostring(last_index),
                 "searchSize=50",
                 "concurrentCount=32",
-                "v=" .. tostring(os.time()),
             }
-            if H.is_str(cur_tok) and cur_tok ~= "" then
-                table.insert(parts, "accessToken=" .. cur_tok)
-            end
-            local parsed = socket_url.parse(server_address)
-            parsed.path = (parsed.path or ""):gsub("/+$", "") .. "/searchBookMultiSSE"
-            parsed.query = table.concat(parts, "&")
-            return socket_url.build(parsed)
-        end
-
-        local server_last_index = nil
-        local server_is_end = false
-        local sse_err = nil
-
-        local function do_fetch(cur_tok)
-            local req_url = build_req_url(cur_tok)
-            local JSON = require("json")
-            local bookutil = require("Legado.spore.bookutil")
-
-            return fetch_sse_stream_sync(req_url, 120, ctx, function(evt_name, data_str)
-                if evt_name == "message" then
-                    local ok_j, obj = pcall(JSON.decode, data_str)
-                    if ok_j and H.is_tbl(obj) then
-                        local chunk = {}
-                        if H.is_tbl(obj.data) then
-                            for _, book in ipairs(obj.data) do
-                                if H.is_tbl(book)
-                                        and bookutil.filter_search(book, search_text, is_exact_search, filter_opts)
-                                        and H.is_str(book.name) and book.name ~= ""
-                                        and H.is_str(book.bookUrl) and book.bookUrl ~= "" then
-                                    table.insert(chunk, book)
-                                end
-                            end
-                        end
-                        if tonumber(obj.lastIndex) then
-                            server_last_index = tonumber(obj.lastIndex)
-                        end
-                        if #chunk > 0 then
-                            ctx.emit("chunk", chunk)
-                        end
+        end,
+        on_message = function(obj, ctx)
+            local chunk = {}
+            if H.is_tbl(obj.data) then
+                for _, book in ipairs(obj.data) do
+                    if H.is_tbl(book)
+                            and bookutil.filter_search(book, search_text, is_exact_search, filter_opts)
+                            and H.is_str(book.name) and book.name ~= ""
+                            and H.is_str(book.bookUrl) and book.bookUrl ~= "" then
+                        table.insert(chunk, book)
                     end
-                elseif evt_name == "end" then
-                    local ok_e, obj_e = pcall(JSON.decode, data_str)
-                    if ok_e and H.is_tbl(obj_e) then
-                        if tonumber(obj_e.lastIndex) then
-                            server_last_index = tonumber(obj_e.lastIndex)
-                        end
-                        if obj_e.isEnd == true then
-                            server_is_end = true
-                        end
-                    end
-                    return true
-                elseif evt_name == "error" then
-                    local ok_e, obj_e = pcall(JSON.decode, data_str)
-                    local msg = ok_e and H.is_tbl(obj_e) and obj_e.errorMsg or data_str
-                    if H.is_str(msg) and (msg:find("NEED_LOGIN", 1, true) or msg:find("登录", 1, true)) then
-                        return "RETRY_LOGIN"
-                    end
-                    return msg or "搜索失败"
-                end
-                return false
-            end)
-        end
-
-        local ok_f, err_f = do_fetch(token)
-        if (not ok_f and err_f and (err_f:find("401") or err_f == "RETRY_LOGIN")) or (err_f == "RETRY_LOGIN") then
-            if self._need_login then
-                local ok_lg2, new_tok2 = self:reader3Login()
-                if ok_lg2 and H.is_str(new_tok2) then
-                    ok_f, err_f = do_fetch(new_tok2)
                 end
             end
-        end
-
-        if not ok_f and err_f ~= "RETRY_LOGIN" and err_f ~= "已取消" then
-            error({ message = err_f or sse_err or "网络请求失败" })
-        end
-
-        return {
-            lastIndex = server_is_end and nil or server_last_index,
-            isEnd = server_is_end,
-        }
-    end, { timeout = 125 })
-
-    if H.is_func(on_chunk) then
-        task:on("chunk", function(chunk)
+            if #chunk > 0 then
+                ctx.emit("chunk", chunk)
+            end
+        end,
+        build_result = function(server_is_end, server_last_index)
+            return {
+                lastIndex = server_is_end and nil or server_last_index,
+                isEnd = server_is_end,
+            }
+        end,
+        on_chunk = H.is_func(on_chunk) and function(chunk)
             local filtered_chunk = {}
             for _, b in ipairs(chunk) do
                 if not dedup[b.bookUrl] then
@@ -809,11 +815,8 @@ function M:searchBookMulti(options, on_chunk, on_finish)
             if #filtered_chunk > 0 then
                 on_chunk(filtered_chunk)
             end
-        end)
-    end
-
-    if H.is_func(on_finish) then
-        task:on("done", function(ok, res)
+        end or nil,
+        on_done = H.is_func(on_finish) and function(ok, res)
             if ok then
                 local last_idx = (type(res) == "table" and res.lastIndex) or nil
                 on_finish(true, nil, last_idx)
@@ -821,14 +824,8 @@ function M:searchBookMulti(options, on_chunk, on_finish)
                 local Error = require("Legado.Helper.Error")
                 on_finish(false, Error.extract_message(res))
             end
-        end)
-    end
-
-    return function()
-        if not task:is_done() then
-            task:cancel("已取消")
-        end
-    end
+        end or nil,
+    })
 end
 
 M._parsers = require("Legado.Helper.SSEClientCopas")._parsers

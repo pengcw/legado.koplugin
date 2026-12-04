@@ -57,13 +57,17 @@ function M.take_image_action(attrs, opts)
     local action, meta = ReviewLink.from_metadata(metadata.val)
     local queue = opts.review_image_hrefs and opts.review_image_hrefs[metadata.val]
     local href
-    if queue and queue[queue.cursor] then
+    if opts.hide_reviews then
+        if not meta or not (meta.click or meta.js or meta.style == "text" or meta.style == "TEXT") then
+            return
+        end
+    elseif queue and queue[queue.cursor] then
         href = queue[queue.cursor]
         queue.cursor = queue.cursor + 1
     else
         href = register(action, opts)
     end
-    if not href then return end
+    if not href and not opts.hide_reviews then return end
     meta.click, meta.js = nil, nil
     if meta.style == "text" or meta.style == "TEXT" then meta.style = nil end
     if next(meta) then
@@ -72,17 +76,6 @@ function M.take_image_action(attrs, opts)
         attrs["data-legado-image-meta"] = nil
     end
     return href
-end
-
-function M.has_markup(content)
-    if content:find("<reader-review ", 1, true) then return true end
-    if content:find('src="dp:', 1, true) then return true end
-    if not content:find(" data-legado-image-meta=", 1, true) then return false end
-    for encoded in content:gmatch('data%-legado%-image%-meta="([%w+/=]+)"') do
-        load_dependencies()
-        if ReviewLink.from_metadata(encoded) then return true end
-    end
-    return false
 end
 
 local function map_tags(content, transform)
@@ -116,6 +109,27 @@ local function map_tags(content, transform)
     return table.concat(result)
 end
 
+local function read_image_options(tag, pos, outer_quote)
+    local fields = {}
+    while true do
+        local _, key, quote, start = tag:match([[^%s*(['"])([^'"]+)%1%s*:%s*(['"])()]], pos)
+        if not start then return end
+        local finish = tag:find(quote, start, true)
+        if not finish then return end
+        local value = tag:sub(start, finish - 1)
+        if value:find('\\', 1, true) or fields[key] ~= nil then return end
+        fields[key] = value
+        local separator, next_pos = tag:match('^%s*([,}])()', finish + 1)
+        if separator == '}' then
+            local attr_end = tag:match('^%s*()', next_pos)
+            if tag:sub(attr_end, attr_end) == outer_quote then return attr_end, fields end
+            return
+        end
+        if separator ~= ',' then return end
+        pos = next_pos
+    end
+end
+
 local function each_attribute(tag, visit)
     local cursor = 1
     while true do
@@ -123,25 +137,83 @@ local function each_attribute(tag, visit)
         if not last then return end
         local start = last + 1
         local quote = tag:sub(start, start)
-        local finish
+        key = key:lower()
+        local finish, options
         if quote == '"' or quote == "'" then
             start = start + 1
             finish = tag:find(quote, start, true) or (#tag + 1)
+            if key == 'src' or key == 'data-src' or key == 'data-original' then
+                local object = tag:match('^[^%s<>]-,%s*{()', start)
+                if object and object <= finish then
+                    local attr_end
+                    attr_end, options = read_image_options(tag, object, quote)
+                    finish = attr_end or finish
+                end
+            end
         else
             finish = tag:find('[%s>]', start) or (#tag + 1)
         end
-        if visit(key:lower(), tag:sub(start, finish - 1), start) then return end
+        if visit(key, tag:sub(start, finish - 1), options) then return end
         cursor = finish + 1
     end
 end
 
+local function is_dp(src)
+    return src:match('^dp:%d+$') or src:match('^dp:%d+,%s*{')
+end
+
+function M.has_markup(content)
+    if content:find("<reader-review ", 1, true) then return true end
+    if content:find("dp:", 1, true) and content:find("<[Ii][Mm][Gg][%s/>]") then
+        local has_dp = false
+        map_tags(content, function(tag)
+            if has_dp or not tag:lower():match('^<img[%s/>]') then return tag end
+            each_attribute(tag, function(key, value)
+                if (key == 'src' or key == 'data-src' or key == 'data-original') and is_dp(value) then
+                    has_dp = true
+                    return true
+                end
+            end)
+            return tag
+        end)
+        if has_dp then return true end
+    end
+    if not content:find(" data-legado-image-meta=", 1, true) then return false end
+    for encoded in content:gmatch('data%-legado%-image%-meta="([%w+/=]+)"') do
+        load_dependencies()
+        if ReviewLink.from_metadata(encoded) then return true end
+    end
+    return false
+end
+
 local REVIEW_TYPES = {qtbzs = true, qmpl = true, ['qmpl-god'] = true}
-local function known_review_image(src, style, kind, action, loading)
+local REVIEW_LABELS = {['段评'] = true, ['章评'] = true, ['神评'] = true, ['本章说'] = true}
+local function is_review_label(label)
+    if not label then return false end
+    if REVIEW_LABELS[label] then return true end
+    for suffix in pairs(REVIEW_LABELS) do
+        if label:sub(-#suffix) == suffix then return true end
+    end
+    return false
+end
+local function known_review_image(kind, action)
     if not action then return false end
     if REVIEW_TYPES[kind] then return true end
-    if loading then return false end
-    if style == 'text' or style == 'TEXT' then return true end
-    return style == 'FULL' and src:find('^data:image/svg%+xml') ~= nil
+    if action:match([[^%s*qmOpenComment%.call%s*%(%s*this%s*,%s*.+%s*%)%s*;?%s*$]]) then
+        return true
+    end
+    local name, _, url, args = action:match([[^%s*([%w_.]+)%s*%(%s*(['"])([^'"]-)%2%s*,%s*(.-)%s*%)%s*;?%s*$]])
+    if not url or not ReviewLink.http_url(url) then return false end
+    local _, label = args:match([[^(['"])([^'"]-)%1$]])
+    if name == 'showCmt' then
+        if not label then
+            local _, _, last = args:match([[^(['"])[^'"]-%1%s*,%s*(['"])([^'"]-)%2$]])
+            label = last
+        end
+        return REVIEW_LABELS[label] == true
+    end
+    return (name == 'showFanqieComment' and label == '本章说')
+        or (name == 'java.showReadingBrowser' and is_review_label(label))
 end
 
 function M.strip_reviews(content)
@@ -150,28 +222,32 @@ function M.strip_reviews(content)
         if lower:match('^</?comment[%s/>]') or lower:match('^</?note[%s/>]')
                 or lower:match('^</?reader%-review[%s/>]') then return '' end
         if not lower:match('^<img[%s/>]') then return tag end
-        local src, encoded, options
-        each_attribute(tag, function(key, value)
+        local src, encoded, options, onpress
+        each_attribute(tag, function(key, value, image_options)
             if key == 'data-legado-image-meta' then encoded = value end
+            if key == 'onpress' then onpress = value end
             if not src and (key == 'src' or key == 'data-src' or key == 'data-original') then
                 src = value
-                options = value:match(',%s*({.*})%s*$')
+                options = image_options
             end
         end)
-        src = src or ''
-        if src:match('^dp:%d+$') or src:match('^dp:%d+,%s*{') then return '' end
+        if src and is_dp(src) then return '' end
         if encoded then
             load_dependencies()
             local action, meta = ReviewLink.from_metadata(encoded)
-            if meta and known_review_image(src, meta.style, meta.type, action,
-                    meta.headers or meta.imageDecode) then return '' end
-        elseif options then
-            local style = options:match('["\']style["\']%s*:%s*["\']([^"\']+)["\']')
-            local kind = options:match('["\']type["\']%s*:%s*["\']([^"\']+)["\']')
-            local action = options:find('["\']click["\']%s*:%s*["\']%s*[^%s"\']')
-                or options:find('["\']js["\']%s*:%s*["\']%s*[^%s"\']')
-            local loading = options:find('["\']headers["\']%s*:') or options:find('["\']imageDecode["\']%s*:')
-            if known_review_image(src, style, kind, action, loading) then return '' end
+            if action and known_review_image(meta.type, action.value) then return '' end
+        elseif options or onpress then
+            load_dependencies()
+            local kind, action
+            if options then
+                local function valid(value)
+                    return value and #value <= 65536 and value:find('%S') and value or nil
+                end
+                kind = options.type
+                action = valid(options.click) or valid(options.js)
+            end
+            if not action and onpress and #onpress <= 65536 and onpress:find('%S') then action = onpress end
+            if known_review_image(kind, action) then return '' end
         end
         return tag
     end)
@@ -204,7 +280,7 @@ local function has_raw_markup(content)
     return found
 end
 
-function M.begin(content, context, already_normalized)
+function M.begin(content, context, already_normalized, show_book_reviews)
     if not content:find('<', 1, true) then return content end
     local raw = not already_normalized and has_raw_markup(content)
     if not raw and not M.has_markup(content) then return content end
@@ -219,6 +295,10 @@ function M.begin(content, context, already_normalized)
             state.review_normalization_unavailable = true
             return M.strip_reviews(content), state
         end
+    end
+    if show_book_reviews == false then
+        state.hide_reviews = true
+        return M.strip_reviews(content), state
     end
     return M.prepare(content, state), state
 end
@@ -235,6 +315,7 @@ function M.prepare_image(attrs, state)
         attrs.onpress = nil
         return nil
     end
+    if state.hide_reviews then attrs.onpress = nil end
     return M.take_image_action(attrs, state)
 end
 

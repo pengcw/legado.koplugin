@@ -5,6 +5,7 @@ local H = require("Legado/Helper")
 local FS = require("Legado.Helper.FS")
 local Env = require("Legado.Helper.Env")
 local httpReq = require("Legado.Helper.Http")
+local Probe = require("Legado.Helper.Probe")
 local image_meta = require("Legado.Helper.image_meta")
 
 local LEGADO_ERR_PREFIX = '{"isSuccess":false'
@@ -90,6 +91,7 @@ local Z_NO_FLUSH = 0
 local Z_OK = 0
 local Z_STREAM_END = 1
 local GUNZIP_CHUNK_SIZE = 32 * 1024
+local MAX_IMAGE_DOWNLOAD = 128 * 1024 * 1024
 local MAX_GUNZIP_OUTPUT = 64 * 1024 * 1024
 
 local function get_zlib_version()
@@ -160,11 +162,6 @@ function M.gunzip(data, options)
     return table.concat(chunks)
 end
 
-local function save_processed(data, output_path)
-    local ok = util.writeToFile(data, output_path, true)
-    return ok and true or false
-end
-
 function M.findCustomCoverFileInDir(cover_path_no_ext)
     if not H.is_str(cover_path_no_ext) then return nil end
     local dir, image_filename = util.splitFilePathName(cover_path_no_ext)
@@ -189,7 +186,38 @@ function M.get_default_cover_cache(book_cache_id)
         return nil
     end
     local cover_path_no_ext = Env.getCoverCacheFilePath(book_cache_id)
-    return M.findCustomCoverFileInDir(cover_path_no_ext)
+    local path, name = M.findCustomCoverFileInDir(cover_path_no_ext)
+    if path then Probe.event("Cover", "封面缓存命中", book_cache_id) end
+    return path, name
+end
+
+local function withCoverLock(cover_path_no_ext, operation)
+    local lock = cover_path_no_ext .. ".lock"
+    if not FS.tryAcquireDirectoryLock(lock, 60) then return nil end
+    local ok, path, name = pcall(operation)
+    if not require("libs/libkoreader-lfs").rmdir(lock) then
+        logger.warn("cover: failed to release lock", lock)
+    end
+    if not ok then
+        logger.warn("cover: operation failed", path)
+        return nil
+    end
+    return path, name
+end
+
+function M.copyCachedCover(book_cache_id, source, ext)
+    if not (H.is_str(book_cache_id) and book_cache_id ~= ""
+            and H.is_str(source) and source ~= ""
+            and H.is_str(ext) and ext:match("^[a-z0-9]+$")) then
+        return nil
+    end
+    local cover_path_no_ext = Env.getCoverCacheFilePath(book_cache_id)
+    return withCoverLock(cover_path_no_ext, function()
+        local path, name = M.get_default_cover_cache(book_cache_id)
+        if path then return path, name end
+        local dest = cover_path_no_ext .. "." .. ext
+        if FS.copyAtomic(source, dest) then return dest, "cover." .. ext end
+    end)
 end
 
 function M.download_cover(book_cache_id, img_src, is_force, opts)
@@ -208,56 +236,35 @@ function M.download_cover(book_cache_id, img_src, is_force, opts)
     end
 
     local cover_path_no_ext = Env.getCoverCacheFilePath(book_cache_id)
-    local lock_path = cover_path_no_ext .. ".downloading"
-
-    if util.fileExists(lock_path) then
-        if not FS.isFileOlderThan(lock_path, 60) then
-            logger.warn("download_cover: Cover download already in progress", book_cache_id)
-            return nil, nil
-        else
-            util.removeFile(lock_path)
-        end
-    end
-
     local dir = util.splitFilePathName(cover_path_no_ext)
     FS.checkAndCreateFolder(dir)
-    util.writeToFile("", lock_path)
-    local imgdata, ext_or_err = M.download_image(img_src, opts)
-    if not imgdata then
-        util.removeFile(lock_path)
-        logger.dbg("download_cover: failed", img_src, ext_or_err)
-        return nil, nil
+    local tmp, ext, size = M.stageImageDownload(img_src, cover_path_no_ext, opts)
+    if not tmp then
+        logger.dbg("download_cover: failed", img_src, ext)
+        return nil
     end
-    local ext = ext_or_err
-
-    if #imgdata < 1024 then
-        util.removeFile(lock_path)
-        logger.dbg("download_cover: Image size is less than 1KB, discarding", #imgdata)
-        return nil, nil
+    if size < 1024 then
+        os.remove(tmp)
+        return nil
     end
 
-    local final_img_path = string.format("%s.%s", cover_path_no_ext, ext)
-
-    local is_success = save_processed(imgdata, lock_path, ext)
-    if not is_success then
-        util.removeFile(lock_path)
-        logger.dbg("download_cover: Invalid cover image data")
-        return nil, nil
-    end
-
-    local extensions = image_meta.IMAGE_EXTENSIONS
-    for _, old_ext in ipairs(extensions) do
-        local old_path = string.format("%s.%s", cover_path_no_ext, old_ext)
-        if util.fileExists(old_path) then util.removeFile(old_path) end
-    end
-
-    local ok_rename, err_rename = os.rename(lock_path, final_img_path)    if not ok_rename then
-        logger.err("download_cover: rename failed", err_rename)
-        return nil, nil
-    end
-
-    local _, image_filename = util.splitFilePathName(final_img_path)
-    return final_img_path, image_filename
+    local published_path, published_name = withCoverLock(cover_path_no_ext, function()
+        if not is_force then
+            local path, name = M.get_default_cover_cache(book_cache_id)
+            if path then return path, name end
+        end
+        local final_img_path = cover_path_no_ext .. "." .. ext
+        if not os.rename(tmp, final_img_path) then return nil end
+        tmp = nil
+        for _, old_ext in ipairs(image_meta.IMAGE_EXTENSIONS) do
+            local old_path = cover_path_no_ext .. "." .. old_ext
+            if old_ext ~= ext and util.fileExists(old_path) then util.removeFile(old_path) end
+        end
+        local _, image_filename = util.splitFilePathName(final_img_path)
+        return final_img_path, image_filename
+    end)
+    if tmp then os.remove(tmp) end
+    return published_path, published_name
 end
 
 function M.extract_urls_from_html(content, proxy_resolver_func)
@@ -297,23 +304,7 @@ function M.get_url_extension(url)
     return ext or "", filename
 end
 
-function M.download_image(url, opts)
-    if type(url) ~= "string" or url == "" then
-        return nil, "invalid image url"
-    end
-    opts = opts or {}
-
-    local ok, resp = httpReq({
-        url = url,
-        timeout = opts.timeout or 60,
-        headers = opts.headers,
-        is_pic = true,
-    }, true)
-    if not ok or type(resp) ~= "table" or not resp['data'] then
-        return nil, (type(resp) == "string" and resp) or "image download failed"
-    end
-
-    local data = resp['data']
+local function validate_image(data, url)
     if data:sub(1, 2) == "\x1f\x8b" then
         local raw, gerr = M.gunzip(data)
         if not raw then
@@ -345,6 +336,77 @@ function M.download_image(url, opts)
         ext = "img"
     end
     return data, ext
+end
+
+function M.download_image(url, opts)
+    if type(url) ~= "string" or url == "" then
+        return nil, "invalid image url"
+    end
+    opts = opts or {}
+
+    local ok, resp = httpReq({
+        url = url,
+        timeout = opts.timeout or 60,
+        headers = opts.headers,
+        is_pic = true,
+    }, true)
+    if not ok or type(resp) ~= "table" or not resp['data'] then
+        return nil, (type(resp) == "string" and resp) or "image download failed"
+    end
+
+    return validate_image(resp.data, url)
+end
+
+function M.download_image_to(url, path, opts)
+    if type(url) ~= "string" or url == "" then
+        return nil, "invalid image url"
+    end
+    opts = opts or {}
+    local file, err = io.open(path, "wb")
+    if not file then return nil, err end
+    local function fail(reason)
+        os.remove(path)
+        return nil, reason
+    end
+    local ok, resp = httpReq({url = url, timeout = opts.timeout or 60, headers = opts.headers,
+        is_pic = true, file = file, max_bytes = MAX_IMAGE_DOWNLOAD}, true)
+    if not ok then return fail(resp) end
+    file, err = io.open(path, "rb")
+    if not file then return fail(err) end
+    local size = file:seek("end")
+    local headers = type(resp) == "table" and resp.headers or {}
+    local length = not headers["transfer-encoding"] and tonumber(headers["content-length"])
+    if not size or (length and size ~= length) then
+        file:close()
+        return fail("incomplete image")
+    end
+    file:seek("set")
+    local head = file:read(64 * 1024) or ""
+    if image_meta.is_valid_image(head, size) then
+        file:close()
+        return image_meta.sniff_format(head), size
+    end
+    if size > MAX_GUNZIP_OUTPUT then
+        file:close()
+        return fail("image fallback too large")
+    end
+    local data = size == #head and head or head .. (file:read("*a") or "")
+    file:close()
+    local valid, ext = validate_image(data, url)
+    if not valid then return fail(ext) end
+    if valid ~= data and not FS.writeAtomic(path, valid) then return fail("image write failed") end
+    return ext, #valid
+end
+
+function M.stageImageDownload(url, prefix, opts)
+    local tmp = FS.createTempFile(prefix .. ".tmp-XXXXXX")
+    if not tmp then return nil, "无法创建图片临时文件" end
+    local ok, ext, size = pcall(M.download_image_to, url, tmp, opts)
+    if not ok or not ext then
+        os.remove(tmp)
+        return nil, ok and size or ext
+    end
+    return tmp, ext, size
 end
 
 return M

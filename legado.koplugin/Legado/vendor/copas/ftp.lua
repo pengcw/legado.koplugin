@@ -39,13 +39,13 @@ local default = {
 -- a copy of the version in LuaSockets' ftp.lua
 -- no 'create' can be passed in the string form, hence a local copy here
 local function parse(u)
-    local t = socket.try(url.parse(u, default))
-    socket.try(t.scheme == "ftp", "wrong scheme '" .. t.scheme .. "'")
-    socket.try(t.host, "missing hostname")
+    local t = copas.try(url.parse(u, default))
+    copas.try(t.scheme == "ftp", "wrong scheme '" .. t.scheme .. "'")
+    copas.try(t.host, "missing hostname")
     local pat = "^type=(.)$"
     if t.params then
         t.type = socket.skip(2, string.find(t.params, pat))
-        socket.try(t.type == "a" or t.type == "i",
+        copas.try(t.type == "a" or t.type == "i",
             "invalid type '" .. t.type .. "'")
     end
     return t
@@ -65,7 +65,7 @@ _M.parseRequest = function(u, body)
 end
 --]]
 
-_M.put = socket.protect(function(putt, body)
+_M.put = copas.protect(function(putt, body)
     if type(putt) == "string" then
       putt = _M.parseRequest(putt, body)
       _M.put(putt)
@@ -76,7 +76,7 @@ _M.put = socket.protect(function(putt, body)
     end
 end)
 
-_M.get = socket.protect(function(gett)
+_M.get = copas.protect(function(gett)
     if type(gett) == "string" then
       gett = _M.parseRequest(gett)
       _M.get(gett)

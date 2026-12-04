@@ -1,4 +1,4 @@
-local Cache = require("Legado.spore.local.resources.cache")
+local Cache = require("Legado.resource_cache.store")
 local Localizer = require("Legado.spore.local.resources.localizer")
 local Probe = require("Legado.Helper.Probe")
 local M = {}
@@ -12,7 +12,7 @@ function M.new(root)
         stream:throw_if_cancelled()
         local failures = 0
         local ok, prepared = pcall(function()
-            local download = require("Legado.spore.local.resources.downloader").new{
+            local download = require("Legado.resource_cache.downloader").new{
                 probe_url = "browser_public_image",
             }
             local cache = Cache.new{

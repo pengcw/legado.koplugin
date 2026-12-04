@@ -1,4 +1,5 @@
 local M = {
+    preview_session = tostring(os.time()) .. tostring({}),
     debug_enabled = false,
     _selected_book = nil,
     _displayed_chapter = nil,
@@ -19,6 +20,7 @@ local M = {
     plg_path = nil,
     is_low_version = nil,
     last_search_input = nil,
+    last_source_filter_query = "",
 
     _local_mode = false,
     LOCAL_MODE_ENTRY_ENABLED = true,

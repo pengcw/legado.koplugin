@@ -5,7 +5,7 @@ local util = require("util")
 local H = require("Legado/Helper")
 local FS = require("Legado.Helper.FS")
 local BookSourceLogin = require("Legado.Helper.BookSourceLogin")
-local rapidjson = require("rapidjson")
+local rapidjson = require("Legado.Helper.Json")
 
 local M = {
     dbPath = nil,
@@ -33,7 +33,24 @@ local function custom_concat(tbl, sep)
     return table.concat(result, sep)
 end
 
-local BOOKINFO_DB_VERSION = 20261102
+local BOOKINFO_DB_VERSION = 20261203
+local EXPLORE_SCHEMA = [[
+CREATE TABLE IF NOT EXISTS app_state (
+    namespace TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL,
+    PRIMARY KEY(namespace, scope, key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS explore_cache (
+    scope TEXT NOT NULL, source_url TEXT NOT NULL, kind TEXT NOT NULL, entry_key TEXT NOT NULL,
+    source_page INTEGER NOT NULL, payload_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    PRIMARY KEY(scope, source_url, kind, entry_key, source_page)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS explore_cache_expiry ON explore_cache(expires_at);
+]]
+
+local function tryDecodeJson(value)
+    local ok, result = pcall(rapidjson.decode, value)
+    if ok then return result end
+end
 
 local function encode_variable(value)
     if value == nil then return nil end
@@ -42,6 +59,18 @@ local function encode_variable(value)
     local ok, encoded = pcall(rapidjson.encode, value)
     return ok and type(encoded) == "string" and encoded or nil
 end
+
+local CREDENTIALS_SCHEMA = [[
+CREATE TABLE IF NOT EXISTS book_source_credentials (
+    credentialId TEXT PRIMARY KEY,
+    bookSourceUrl TEXT NOT NULL,
+    formData TEXT NOT NULL,
+    updatedAt INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_book_source_credentials_url
+    ON book_source_credentials(bookSourceUrl, updatedAt DESC);
+]]
 
 local BOOKINFO_DB_EXTENDED_SCHEMA = [[
 CREATE TABLE IF NOT EXISTS book_sources (
@@ -188,7 +217,7 @@ CREATE INDEX IF NOT EXISTS idx_chapters_chapterindex ON chapters (chapterIndex);
 CREATE INDEX IF NOT EXISTS idx_chapters_cachefilepath ON chapters (cacheFilePath);
 CREATE INDEX IF NOT EXISTS idx_chapters_bookcacheid_lastupdated ON chapters (bookCacheId, lastUpdated);
 CREATE INDEX IF NOT EXISTS idx_task_locks_expire ON task_locks (expire_time);
-]] .. BOOKINFO_DB_EXTENDED_SCHEMA
+]] .. BOOKINFO_DB_EXTENDED_SCHEMA .. EXPLORE_SCHEMA .. CREDENTIALS_SCHEMA
 
 local COLS_BOOK_FULL = "bookCacheId, name, author, bookUrl, origin, originName, originOrder, durChapterIndex, durChapterPos, durChapterTime, durChapterTitle, wordCount, intro, totalChapterNum, kind, sortOrder, cacheExt, coverUrl, btype, variable"
 local COLS_BOOK_INFO = COLS_BOOK_FULL .. ", bs.concurrentRate, bs.respondTime"
@@ -269,7 +298,7 @@ local function _mapChapterRow(row, bookCacheId)
     }
 end
 
-local COLS_BOOK_UI = "bookCacheId, name, author, originName, coverUrl"
+local COLS_BOOK_UI = "bookCacheId, name, author, originName, coverUrl, kind"
 local function _mapBookRowUI(row)
     if not row then return nil end
     return {
@@ -278,6 +307,7 @@ local function _mapBookRowUI(row)
         author = row[3],
         originName = row[4],
         cover = row[5],
+        kind = row[6] or "",
     }
 end
 
@@ -451,6 +481,21 @@ function M:_migrateDB()
     local current_ver = tonumber(conn:rowexec("PRAGMA user_version;")) or 0
     if current_ver >= BOOKINFO_DB_VERSION then return end
 
+    if current_ver > 0 and self.dbPath and util.fileExists(self.dbPath) then
+        pcall(function()
+            conn:exec("PRAGMA wal_checkpoint(TRUNCATE);")
+            local backup_path = self.dbPath .. ".bak"
+            local tmp_path = backup_path .. ".tmp"
+            if util.fileExists(tmp_path) then util.removeFile(tmp_path) end
+            FS.copyFileFromTo(self.dbPath, tmp_path)
+            if util.fileExists(tmp_path) then
+                if not os.rename(tmp_path, backup_path) then
+                    util.removeFile(tmp_path)
+                end
+            end
+        end)
+    end
+
     _migrate_stage(conn, 20261010, function()
         self:initializeSchema()
         for table_name, definitions in pairs(MIGRATION_COLUMNS) do
@@ -473,9 +518,9 @@ function M:_migrateDB()
                 FROM book_sources WHERE summaryJson IS NULL LIMIT 32]])
             if not rows or #rows == 0 then break end
             for _, row in ipairs(rows) do
-                local decoded, source = pcall(rapidjson.decode, row[3])
+                local source = tryDecodeJson(row[3])
                 local summary = "null"
-                if decoded and type(source) == "table" then
+                if type(source) == "table" then
                     summary = rapidjson.encode({
                         exploreUrl = source.exploreUrl, loginUi = source.loginUi, loginUrl = source.loginUrl,
                         session = BookSourceLogin.hasNonemptyValue(source.session) and 1 or nil,
@@ -517,6 +562,8 @@ function M:_migrateDB()
             end
         end
     end)
+    _migrate_stage(conn, 20261124, function() conn:exec(EXPLORE_SCHEMA) end)
+    _migrate_stage(conn, BOOKINFO_DB_VERSION, function() conn:exec(CREDENTIALS_SCHEMA) end)
 end
 
 local function _is_corrupt_error(err)
@@ -528,40 +575,57 @@ local function _is_corrupt_error(err)
         or s:find("unsupported file format", 1, true) ~= nil
 end
 
-function M:_initDB(is_repair)
-    local db
+local function _remove_db_files(db_path)
+    for _, suffix in ipairs({ "", "-wal", "-shm" }) do
+        local path = db_path .. suffix
+        if util.fileExists(path) then
+            util.removeFile(path)
+        end
+    end
+end
+
+function M:_initDB()
     local success, rc = pcall(function()
-        db = self:_openDB()
+        local db = self:_openDB()
         db:exec(BOOKINFO_DB_SCHEMA)
         return db:exec("PRAGMA user_version=" .. BOOKINFO_DB_VERSION .. ";")
     end)
+    self:closeDB()
     if success then
         logger.dbg("Database schema initialized successfully.")
         self.dbCreated = true
-        self:closeDB()
-    else
-        logger.dbg("Failed to initialize database schema. Return code: " .. tostring(rc))
-        self:closeDB()
-        local last_backup_db = self.dbPath .. ".bak"
-        local has_backup = util.fileExists(last_backup_db)
-        if has_backup then
-            FS.copyFileFromTo(last_backup_db, self.dbPath)
-            util.removeFile(last_backup_db)
-            if util.fileExists(self.dbPath .. "-wal") then util.removeFile(self.dbPath .. "-wal") end
-            if util.fileExists(self.dbPath .. "-shm") then util.removeFile(self.dbPath .. "-shm") end
-            logger.dbg("The backup database has been restored")
-        else
-            if util.fileExists(self.dbPath) then
-                util.removeFile(self.dbPath)
-                if util.fileExists(self.dbPath .. "-wal") then util.removeFile(self.dbPath .. "-wal") end
-                if util.fileExists(self.dbPath .. "-shm") then util.removeFile(self.dbPath .. "-shm") end
-                logger.dbg("Removed corrupt database file")
-            end
-            if not is_repair then
-                self:_initDB(true)
-            end
-        end
+        return true
     end
+    logger.warn("BookInfoDB: failed to initialize database schema:", tostring(rc))
+    return false
+end
+
+function M:_repairDB()
+    self:closeDB()
+    local backup_path = self.dbPath .. ".bak"
+    if util.fileExists(backup_path) then
+        _remove_db_files(self.dbPath)
+        if not os.rename(backup_path, self.dbPath) then
+            pcall(FS.copyFileFromTo, backup_path, self.dbPath)
+            util.removeFile(backup_path)
+        end
+        local ok, db_or_err = pcall(function()
+            local d = self:_openDB()
+            self:_migrateDB()
+            return d
+        end)
+        if ok and db_or_err then
+            logger.warn("BookInfoDB: restored database from backup")
+            return db_or_err
+        end
+        logger.warn("BookInfoDB: backup database is also corrupt, rebuilding:", tostring(db_or_err))
+        self:closeDB()
+    end
+    _remove_db_files(self.dbPath)
+    self:_initDB()
+    local clean_db = self:_openDB()
+    self:_migrateDB()
+    return clean_db
 end
 
 function M:closeDB()
@@ -596,15 +660,12 @@ function M:getDB()
             if not self._in_repair and _is_corrupt_error(err_str) then
                 logger.warn("BookInfoDB: detected corrupt database, triggering repair:", err_str)
                 self._in_repair = true
-                self:closeDB()
-                self:_initDB()
-                if not util.fileExists(self.dbPath) then
-                    self:_initDB()
-                end
+                local repair_ok, clean_db = pcall(self._repairDB, self)
                 self._in_repair = nil
-                local clean_db = self:_openDB()
-                self:_migrateDB()
-                return clean_db
+                if repair_ok then
+                    return clean_db
+                end
+                error(clean_db, 0)
             end
             error(db_or_err, 0)
         end
@@ -676,7 +737,9 @@ local function validate_data_list(data_list)
 end
 
 local function adapt_value(v)
-    if type(v) == "boolean" then
+    if v == nil or v == rapidjson.null then
+        return nil
+    elseif type(v) == "boolean" then
         return bool_to_number(v)
     elseif type(v) == "table" and v.__type_ext == 'blob' then
         return SQ3.blob(v[1], v.__ext_size)
@@ -893,7 +956,7 @@ ON CONFLICT(bookShelfId, bookCacheId) DO UPDATE SET
     local batch_data = {}
     for _, item in ipairs(legado_data) do
         local name = H.is_str(item.name) and util.trim(item.name) or ""
-        local author = tostring(item.author)
+        local author = tostring(item.author or "")
         local bookUrl = item.bookUrl
 
         if name ~= "" and H.is_str(bookUrl) then
@@ -971,6 +1034,17 @@ function M:getBookinfo(bookShelfId, bookCacheId)
     end
 
     return {}
+end
+
+function M:hasBookByUrl(bookShelfId, bookUrl)
+    if not H.is_str(bookShelfId) or not H.is_str(bookUrl) or bookUrl == "" then
+        return false
+    end
+    local result = self:execute(
+        "SELECT 1 FROM books WHERE isEnabled = 1 AND bookShelfId = ? AND bookUrl = ? LIMIT 1;",
+        { bookShelfId, bookUrl }
+    )
+    return result ~= nil and #result > 0
 end
 
 function M:getAllBookCacheInfo()
@@ -1063,10 +1137,13 @@ ON CONFLICT(bookCacheId, chapterIndex) DO UPDATE SET
             if not H.is_str(chapter.title) or chapter.title == '' then
                 chapter.title = string.format('第%s章', chapter.index)
             end
+            local raw_url = chapter.url or chapter.chapterUrl
+            local chapter_url = H.is_str(raw_url) and raw_url or nil
+            local chapter_tag = (H.is_str(chapter.tag) or H.is_num(chapter.tag)) and tostring(chapter.tag) or nil
             table.insert(batch_data, {
                 bookCacheId, chapter.index, chapter.title, chapter.isVolume and 1 or 0,
-                chapter.url or chapter.chapterUrl, encode_variable(chapter.variable),
-                chapter.tag, type(chapter.isVip) == "boolean" and (chapter.isVip and 1 or 0) or nil,
+                chapter_url, encode_variable(chapter.variable),
+                chapter_tag, type(chapter.isVip) == "boolean" and (chapter.isVip and 1 or 0) or nil,
                 type(chapter.isPay) == "boolean" and (chapter.isPay and 1 or 0) or nil
             })
 
@@ -1161,8 +1238,15 @@ function M:getChapterCount(bookCacheId, readable_only)
     return 0
 end
 
-function M:getLastReadChapter(bookCacheId)
+function M:getLastReadChapter(bookCacheId, bookShelfId)
     if not H.is_str(bookCacheId) then return 0 end
+    if H.is_str(bookShelfId) then
+        local rows = self:execute([[
+            SELECT COALESCE(durChapterIndex, 0) FROM books
+            WHERE bookShelfId = ? AND bookCacheId = ? LIMIT 1
+        ]], { bookShelfId, bookCacheId })
+        if rows[1] then return tonumber(rows[1][1]) or 0 end
+    end
     local rows = self:execute([[
         SELECT COALESCE(durChapterIndex, 0) FROM books
         WHERE bookCacheId = ? ORDER BY durChapterTime DESC LIMIT 1
@@ -1429,11 +1513,11 @@ function M:updateIsRead(chapter, isRead, is_update_timestamp)
     return self:dynamicUpdateChapters(chapter, update_state)
 end
 
-function M:updateReadingProgress(bookShelfId, bookCacheId, chapterIndex, chapterTitle, durChapterPos)
+function M:updateReadingProgress(bookShelfId, bookCacheId, chapterIndex, chapterTitle, durChapterPos, durChapterTime)
     if not (H.is_str(bookCacheId) and H.is_num(chapterIndex)) then
         return false
     end
-    local now_ms = os.time() * 1000
+    local ts = H.is_num(durChapterTime) and durChapterTime or (os.time() * 1000)
     local conditions = {
         bookCacheId = bookCacheId,
     }
@@ -1444,8 +1528,8 @@ function M:updateReadingProgress(bookShelfId, bookCacheId, chapterIndex, chapter
         durChapterIndex = chapterIndex,
         durChapterTitle = chapterTitle or "",
         durChapterPos = durChapterPos or 0,
-        durChapterTime = now_ms,
-        sortOrder = now_ms,
+        durChapterTime = ts,
+        sortOrder = ts,
     }
     if conditions.bookShelfId then
         local result = self:dynamicUpdate('books', update, conditions)
@@ -1711,6 +1795,40 @@ function M:removeBookShelf(bookShelfId)
     return perform_delete(bookShelfId)
 end
 
+local function decodeFirstCell(rows)
+    if rows and rows[1] then return tryDecodeJson(rows[1][1]) end
+end
+
+function M:getAppState(namespace, scope, key)
+    return decodeFirstCell(self:execute("SELECT value_json FROM app_state WHERE namespace=? AND scope=? AND key=?", {namespace, scope, key}))
+end
+
+function M:setAppState(namespace, scope, key, value)
+    if value == nil then
+        return self:execute("DELETE FROM app_state WHERE namespace=? AND scope=? AND key=?", {namespace, scope, key})
+    end
+    return self:execute("INSERT OR REPLACE INTO app_state(namespace,scope,key,value_json) VALUES(?,?,?,?)",
+        {namespace, scope, key, rapidjson.encode(value)})
+end
+
+function M:getExploreCache(scope, source, kind, key, page)
+    return decodeFirstCell(self:execute([[SELECT payload_json FROM explore_cache WHERE scope=? AND source_url=? AND kind=?
+        AND entry_key=? AND source_page=? AND expires_at>?]], {scope, source, kind, key, page, os.time()}))
+end
+
+function M:setExploreCache(scope, source, kind, key, page, payload)
+    return self:execute([[INSERT OR REPLACE INTO explore_cache(scope,source_url,kind,entry_key,source_page,payload_json,expires_at)
+        VALUES(?,?,?,?,?,?,?)]], {scope, source, kind, key, page, rapidjson.encode(payload), os.time() + 5*3600})
+end
+
+function M:clearExploreSource(scope, source)
+    return self:execute("DELETE FROM explore_cache WHERE scope=? AND source_url=?", {scope, source})
+end
+
+function M:purgeExpiredExploreCache()
+    return self:execute("DELETE FROM explore_cache WHERE expires_at<=?", {os.time()})
+end
+
 function M:getBookSourcesSyncTime(bookShelfId)
     local rows = self:execute([[
         SELECT lastSuccessAt FROM sync_records
@@ -1785,10 +1903,52 @@ local function record_sync_success(self, scope_id, resource_type, item_count, re
     ]], { "bookshelf", scope_id, resource_type, resource_key or "", tonumber(item_count) or 0 })
 end
 
-local function decode_source_row(row)
+local CREDENTIAL_REF_PREFIX = "cred:"
+local _cred_seq = 0
+
+local function parse_credential_ref(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local decoded = tryDecodeJson(raw)
+    if type(decoded) == "table" then return nil, decoded end
+    if type(decoded) == "string" and decoded:sub(1, #CREDENTIAL_REF_PREFIX) == CREDENTIAL_REF_PREFIX then
+        local id = decoded:sub(#CREDENTIAL_REF_PREFIX + 1)
+        if id ~= "" then return id end
+    end
+    return nil
+end
+
+local function encode_credential_ref(id)
+    return rapidjson.encode(CREDENTIAL_REF_PREFIX .. tostring(id))
+end
+
+local function insert_source_credential(db, shelf, url, encoded, now)
+    _cred_seq = _cred_seq + 1
+    local id = H.md5(string.format("%s|%d|%d|%f", url, now, _cred_seq, os.clock()))
+    db:execute(
+        "INSERT INTO book_source_credentials (credentialId, bookSourceUrl, formData, updatedAt) VALUES (?, ?, ?, ?)",
+        { id, url, encoded, now }
+    )
+    db:execute(
+        "UPDATE book_sources SET loginData = ? WHERE bookShelfId = ? AND bookSourceUrl = ?",
+        { encode_credential_ref(id), shelf, url }
+    )
+end
+
+local function resolve_login_data(db, raw)
+    local id, legacy = parse_credential_ref(raw)
+    if not id then return legacy end
+    local rows = db:execute("SELECT formData FROM book_source_credentials WHERE credentialId = ? LIMIT 1", { id })
+    if type(rows) == "table" and #rows > 0 and type(rows[1][1]) == "string" then
+        local form = tryDecodeJson(rows[1][1])
+        if type(form) == "table" then return form, id end
+    end
+    return nil
+end
+
+local function decode_source_row(db, row)
     if type(row) ~= "table" then return nil end
-    local ok, source = pcall(rapidjson.decode, row[1])
-    if not ok or type(source) ~= "table" then return nil end
+    local source = tryDecodeJson(row[1])
+    if type(source) ~= "table" then return nil end
     source.customOrder = tonumber(row[2]) or 0
     source.enabled = tonumber(row[3]) == 1
     source.enabledExplore = tonumber(row[4]) == 1
@@ -1812,16 +1972,14 @@ local function decode_source_row(row)
     apply_text("loginCheckJs", row[15])
     apply_text("jsLib", row[16])
     if type(row[17]) == "string" and row[17] ~= "" then
-        local session_ok, session = pcall(rapidjson.decode, row[17])
-        if session_ok and type(session) == "table" then
+        local session = tryDecodeJson(row[17])
+        if type(session) == "table" then
             source.session = session
         end
     end
-    if type(row[18]) == "string" and row[18] ~= "" then
-        local login_ok, login_data = pcall(rapidjson.decode, row[18])
-        if login_ok and type(login_data) == "table" then
-            source.loginData = login_data
-        end
+    local login_data = resolve_login_data(db, row[18])
+    if type(login_data) == "table" then
+        source.loginData = login_data
     end
     return source
 end
@@ -1843,23 +2001,27 @@ function M:getEnabledBookSourceSummaries(bookShelfId)
         WHERE enabled = 1 AND bookShelfId = ? ORDER BY customOrder ASC, weight DESC]], { bookShelfId })
     local summaries = {}
     for _, row in ipairs(rows) do
-        local ok, source = pcall(rapidjson.decode, row[6])
-        if ok and type(source) == "table" then
+        local source = tryDecodeJson(row[6])
+        if type(source) == "table" then
             source.bookSourceName, source.bookSourceUrl, source.bookSourceGroup = row[1], row[2], row[3]
             source.enabled, source.enabledExplore = true, tonumber(row[4]) == 1
             if type(row[5]) == "string" and row[5] ~= "" then source.loginUrl = row[5] end
-            for index, field in pairs({ [7] = "session", [8] = "loginData" }) do
-                if type(row[index]) == "string" and row[index] ~= "" then
-                    local valid, value = pcall(rapidjson.decode, row[index])
-                    if valid and type(value) == "table" then source[field] = value end
-                end
+            if type(row[7]) == "string" and row[7] ~= "" then
+                local value = tryDecodeJson(row[7])
+                if type(value) == "table" then source.session = value end
             end
+            local login_data = resolve_login_data(self, row[8])
+            if type(login_data) == "table" then source.loginData = login_data end
             source.hasLogin = BookSourceLogin.hasLogin(source) and true or false
             source.loginUi, source.session, source.loginData = nil, nil, nil
             summaries[#summaries + 1] = source
         end
     end
     return summaries
+end
+
+local function invalidateShelfSourceExploreCache(db, shelf, url)
+    db:execute("DELETE FROM explore_cache WHERE source_url=? AND instr(scope, ? || char(10))=1", {url, shelf})
 end
 
 function M:importBookSources(bookShelfId, sources)
@@ -1943,7 +2105,7 @@ function M:importBookSources(bookShelfId, sources)
                 end
                 local enc_ok, raw_json = pcall(rapidjson.encode, snapshot, { sort_keys = true })
                 if enc_ok and type(raw_json) == "string" then
-                    self:execute(sql, {
+                    local changed = self:execute(sql, {
                         bookShelfId,
                         source.bookSourceUrl,
                         source.bookSourceName,
@@ -1968,6 +2130,7 @@ function M:importBookSources(bookShelfId, sources)
                         raw_json,
                         encode_source_summary(snapshot)
                     })
+                    if changed and changed.changes > 0 then invalidateShelfSourceExploreCache(self, bookShelfId, source.bookSourceUrl) end
                     count = count + 1
                 else
                     logger.warn("importBookSources: skip invalid source " .. tostring(source.bookSourceUrl))
@@ -1995,7 +2158,7 @@ function M:syncBookSources(bookShelfId, sources)
         if type(local_sources) == "table" then
             for _, row in ipairs(local_sources) do
                 if not urls[row[1]] then
-                    self:execute("DELETE FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ?", { bookShelfId, row[1] })
+                    self:deleteBookSource(bookShelfId, row[1])
                 end
             end
         end
@@ -2011,7 +2174,7 @@ function M:getEnabledBookSources(bookShelfId)
     local results = self:execute(sql, { bookShelfId })
     if type(results) == "table" then
         for _, row in ipairs(results) do
-            local source = decode_source_row(row)
+            local source = decode_source_row(self, row)
             if source then sources[#sources + 1] = source end
         end
     end
@@ -2024,7 +2187,7 @@ function M:getBookSourceByUrl(bookShelfId, bookSourceUrl, allow_fallback)
     local sql = "SELECT rawJson, customOrder, enabled, enabledExplore, bookSourceGroup, header, dynamicHeader, dynamicVariables, concurrentRate, enabledCookieJar, enabledReview, respondTime, bookUrlPattern, loginUrl, loginCheckJs, jsLib, session, loginData FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ? LIMIT 1"
     local results = self:execute(sql, { bookShelfId, bookSourceUrl })
     if type(results) == "table" and #results > 0 then
-        return decode_source_row(results[1])
+        return decode_source_row(self, results[1])
     end
     if allow_fallback == true then
         local fallback_sql = "SELECT rawJson, customOrder, enabled, enabledExplore, bookSourceGroup, header, dynamicHeader, dynamicVariables, concurrentRate, enabledCookieJar, enabledReview, respondTime, bookUrlPattern, loginUrl, loginCheckJs, jsLib, session, loginData FROM book_sources WHERE bookSourceUrl = ? LIMIT 2"
@@ -2033,7 +2196,7 @@ function M:getBookSourceByUrl(bookShelfId, bookSourceUrl, allow_fallback)
             return nil, "该书源 URL 在多个书架存在，无法安全选择跨书架配置"
         end
         if type(fallback_results) == "table" and #fallback_results == 1 then
-            return decode_source_row(fallback_results[1])
+            return decode_source_row(self, fallback_results[1])
         end
     end
     return nil
@@ -2046,12 +2209,12 @@ function M:getBookSourceRuntimeState(bookShelfId, bookSourceUrl)
     )
     if type(rows) ~= "table" or #rows == 0 then return nil end
     local state = {}
-    for i, field in ipairs({ "session", "loginData" }) do
-        if type(rows[1][i]) == "string" then
-            local ok, value = pcall(rapidjson.decode, rows[1][i])
-            if ok and type(value) == "table" then state[field] = value end
-        end
+    if type(rows[1][1]) == "string" then
+        local value = tryDecodeJson(rows[1][1])
+        if type(value) == "table" then state.session = value end
     end
+    local login_data = resolve_login_data(self, rows[1][2])
+    if type(login_data) == "table" then state.loginData = login_data end
     return state
 end
 
@@ -2086,31 +2249,185 @@ function M:saveBookSourceLoginData(bookShelfId, bookSourceUrl, loginData)
         return false, "invalid book source login key"
     end
 
-    local encoded
     if loginData == nil then
-        encoded = self.nil_object()
-    else
-        if type(loginData) ~= "table" then return false, "login data must be an object" end
-        local ok, value = pcall(rapidjson.encode, loginData, { sort_keys = true })
-        if not ok or type(value) ~= "string" then
-            return false, "failed to encode book source login data"
-        end
-        encoded = value
+        local ok, err = pcall(function()
+            self:execute(
+                "UPDATE book_sources SET loginData = NULL WHERE bookShelfId = ? AND bookSourceUrl = ? AND loginData IS NOT NULL",
+                { bookShelfId, bookSourceUrl }
+            )
+            if tonumber(self:getDB():rowexec("SELECT changes()")) == 0 then
+                local rows = self:execute("SELECT 1 FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ? LIMIT 1",
+                    { bookShelfId, bookSourceUrl })
+                if #rows == 0 then error("书源不存在，未保存凭证", 0) end
+            end
+        end)
+        if not ok then return false, tostring(err) end
+        return true
     end
 
-    local ok, err = pcall(function()
-        self:execute(
-            "UPDATE book_sources SET loginData = ? WHERE bookShelfId = ? AND bookSourceUrl = ? AND loginData IS NOT ?",
-            { encoded, bookShelfId, bookSourceUrl, encoded }
+    if type(loginData) ~= "table" then return false, "login data must be an object" end
+    local enc_ok, encoded = pcall(rapidjson.encode, loginData, { sort_keys = true })
+    if not enc_ok or type(encoded) ~= "string" then
+        return false, "failed to encode book source login data"
+    end
+
+    local now = os.time()
+    local ok, err = pcall(self:transaction(function()
+        local rows = self:execute(
+            "SELECT loginData FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ? LIMIT 1",
+            { bookShelfId, bookSourceUrl }
         )
-        if tonumber(self:getDB():rowexec("SELECT changes()")) == 0 then
-            local rows = self:execute("SELECT 1 FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ? LIMIT 1",
-                { bookShelfId, bookSourceUrl })
-            if #rows == 0 then error("书源不存在，未保存凭证", 0) end
+        if #rows == 0 then error("书源不存在，未保存凭证", 0) end
+        local cred_id = parse_credential_ref(rows[1][1])
+        if cred_id then
+            local existing = self:execute(
+                "SELECT 1 FROM book_source_credentials WHERE credentialId = ? LIMIT 1",
+                { cred_id }
+            )
+            if #existing > 0 then
+                self:execute(
+                    "UPDATE book_source_credentials SET formData = ?, updatedAt = ? WHERE credentialId = ?",
+                    { encoded, now, cred_id }
+                )
+                return
+            end
         end
-    end)
+        insert_source_credential(self, bookShelfId, bookSourceUrl, encoded, now)
+    end))
     if not ok then return false, tostring(err) end
     return true
+end
+
+function M:getBookSourceCredentialInfo(bookShelfId, bookSourceUrl)
+    bookShelfId = bookShelfId or "local"
+    if type(bookSourceUrl) ~= "string" or bookSourceUrl == "" then return nil end
+    local rows = self:execute(
+        "SELECT loginData FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ? LIMIT 1",
+        { bookShelfId, bookSourceUrl }
+    )
+    if type(rows) ~= "table" or #rows == 0 or type(rows[1][1]) ~= "string" or rows[1][1] == "" then
+        return nil
+    end
+    local raw = rows[1][1]
+    local form, id = resolve_login_data(self, raw)
+    if not form then return nil end
+    if not id then return { refCount = 1 } end
+    local counts = self:execute("SELECT COUNT(1) FROM book_sources WHERE loginData = ?", { raw })
+    return { refCount = tonumber(counts[1][1]) }
+end
+
+function M:listBookSourceCredentials(bookSourceUrl)
+    if type(bookSourceUrl) ~= "string" or bookSourceUrl == "" then return {} end
+    local rows = self:execute(
+        "SELECT credentialId, formData, updatedAt FROM book_source_credentials WHERE bookSourceUrl = ? ORDER BY updatedAt DESC",
+        { bookSourceUrl }
+    )
+    local list = {}
+    for _, row in ipairs(rows or {}) do
+        local form = type(row[2]) == "string" and tryDecodeJson(row[2]) or nil
+        if type(form) == "table" then
+            list[#list + 1] = {
+                credentialId = row[1],
+                bookSourceUrl = bookSourceUrl,
+                formData = form,
+                updatedAt = tonumber(row[3]) or 0,
+            }
+        end
+    end
+    return list
+end
+
+function M:bindBookSourceCredential(bookShelfId, bookSourceUrl, credentialId)
+    if type(bookShelfId) ~= "string" or type(bookSourceUrl) ~= "string" or bookSourceUrl == ""
+            or type(credentialId) ~= "string" or credentialId == "" then
+        return false, "invalid credential binding key"
+    end
+    local ok, form = pcall(self:transaction(function()
+        local cred_rows = self:execute(
+            "SELECT formData FROM book_source_credentials WHERE credentialId = ? AND bookSourceUrl = ? LIMIT 1",
+            { credentialId, bookSourceUrl }
+        )
+        if #cred_rows == 0 then error("凭证不存在", 0) end
+        local decoded = tryDecodeJson(cred_rows[1][1])
+        if type(decoded) ~= "table" then error("凭证格式错误", 0) end
+        local ref = encode_credential_ref(credentialId)
+        self:execute(
+            "UPDATE book_sources SET loginData = ? WHERE bookShelfId = ? AND bookSourceUrl = ?",
+            { ref, bookShelfId, bookSourceUrl }
+        )
+        if tonumber(self:getDB():rowexec("SELECT changes()")) == 0 then
+            local src_rows = self:execute(
+                "SELECT 1 FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ? LIMIT 1",
+                { bookShelfId, bookSourceUrl }
+            )
+            if #src_rows == 0 then error("书源不存在，无法关联凭证", 0) end
+        end
+        self:execute(
+            "UPDATE book_source_credentials SET updatedAt = ? WHERE credentialId = ?",
+            { os.time(), credentialId }
+        )
+        return decoded
+    end))
+    if not ok then return false, tostring(form) end
+    return true, form
+end
+
+function M:removeBookSourceCredential(bookShelfId, bookSourceUrl, delete_shared)
+    if type(bookShelfId) ~= "string" or type(bookSourceUrl) ~= "string" or bookSourceUrl == "" then
+        return false, "invalid book source credential key"
+    end
+    local ok, err = pcall(self:transaction(function()
+        local rows = self:execute(
+            "SELECT loginData FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ? LIMIT 1",
+            { bookShelfId, bookSourceUrl }
+        )
+        if #rows == 0 then error("书源不存在", 0) end
+        local raw = rows[1][1]
+        local cred_id = parse_credential_ref(raw)
+        if not cred_id then
+            self:execute(
+                "UPDATE book_sources SET loginData = NULL WHERE bookShelfId = ? AND bookSourceUrl = ?",
+                { bookShelfId, bookSourceUrl }
+            )
+            return
+        end
+        local cnt_rows = self:execute("SELECT COUNT(1) FROM book_sources WHERE loginData = ?", { raw })
+        local ref_count = (type(cnt_rows) == "table" and #cnt_rows > 0) and (tonumber(cnt_rows[1][1]) or 0) or 0
+        if ref_count <= 1 or delete_shared == true then
+            self:execute("UPDATE book_sources SET loginData = NULL WHERE loginData = ?", { raw })
+            self:execute("DELETE FROM book_source_credentials WHERE credentialId = ?", { cred_id })
+        else
+            self:execute(
+                "UPDATE book_sources SET loginData = NULL WHERE bookShelfId = ? AND bookSourceUrl = ?",
+                { bookShelfId, bookSourceUrl }
+            )
+        end
+    end))
+    if not ok then return false, tostring(err) end
+    return true
+end
+
+function M:migrateBookSourceCredentials()
+    local migrated = 0
+    local ok, err = pcall(self:transaction(function()
+        local rows = self:execute(
+            "SELECT bookShelfId, bookSourceUrl, loginData FROM book_sources WHERE loginData IS NOT NULL AND loginData != ''"
+        )
+        local now = os.time()
+        for _, row in ipairs(rows or {}) do
+            local shelf, url, raw = row[1], row[2], row[3]
+            local _, legacy = parse_credential_ref(raw)
+            if legacy then
+                insert_source_credential(self, shelf, url, raw, now)
+                migrated = migrated + 1
+            end
+        end
+    end))
+    if not ok then
+        logger.warn("migrateBookSourceCredentials failed:", tostring(err))
+        return 0, tostring(err)
+    end
+    return migrated
 end
 
 function M:clearBookSourceState(bookShelfId, url, kind)
@@ -2129,18 +2446,22 @@ function M:clearBookSourceState(bookShelfId, url, kind)
                     cleaned.variables.__reader_js_cache_v1 = nil
                 end
             else
-                cleaned.cookies, cleaned.cookieJar, cleaned.header = nil, nil, nil
-                if type(cleaned.variables) == "table" then
-                    cleaned.variables["userInfo_" .. url] = nil
+                cleaned.cookies, cleaned.cookieJar = nil, nil
+                local header = cleaned.header
+                local serialized = type(header) == "string"
+                if serialized then header = tryDecodeJson(header) end
+                if type(header) == "table" then
+                    for key in pairs(header) do
+                        if type(key) == "string" and key:lower() == "cookie" then
+                            header[key] = nil
+                            if serialized then cleaned.header = rapidjson.encode(header) end
+                        end
+                    end
                 end
             end
         end
         local saved, err = self:saveBookSourceSession(bookShelfId, url, cleaned)
         if saved ~= true then error(err, 0) end
-        if kind == "cookie" then
-            saved, err = self:saveBookSourceLoginData(bookShelfId, url, nil)
-            if saved ~= true then error(err, 0) end
-        end
         return cleaned
     end))
     if not ok then return false, tostring(session) end
@@ -2321,6 +2642,7 @@ end
 function M:deleteBookSource(bookShelfId, url)
     if not url then return false end
     bookShelfId = bookShelfId or "local"
+    invalidateShelfSourceExploreCache(self, bookShelfId, url)
     self:execute("DELETE FROM book_sources WHERE bookShelfId = ? AND bookSourceUrl = ?", { bookShelfId, url })
     return true
 end

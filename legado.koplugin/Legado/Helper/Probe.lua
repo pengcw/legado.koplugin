@@ -15,40 +15,12 @@ local Probe = {
 
 local DISABLED_SPAN = { disabled = true }
 local socket_mod
-local copas_checked = false
-local copas_mod
+local CopasRuntime = require("Legado.Helper.CopasRuntime")
 
 local function now()
     if not socket_mod then socket_mod = require("socket") end
     return socket_mod.gettime()
 end
-
-local function init_copas_thread_tracking(copas)
-    if not copas or copas._active_threads then return end
-    copas._active_threads = setmetatable({}, { __mode = "k" })
-    local raw_addnamed = copas.addnamedthread
-    copas.addnamedthread = function(name, handler, ...)
-        return raw_addnamed(name, function(...)
-            local co = coroutine.running()
-            if co then copas._active_threads[co] = true end
-            return handler(...)
-        end, ...)
-    end
-end
-
-local function get_copas()
-    if not copas_checked then
-        copas_checked = true
-        local ok, loaded = pcall(require, "Legado.vendor.copas")
-        if ok then
-            copas_mod = loaded
-            init_copas_thread_tracking(copas_mod)
-        end
-    end
-    return copas_mod
-end
-
-get_copas()
 
 local function category_enabled(category)
     local categories = Probe.CATEGORIES
@@ -127,15 +99,7 @@ function Probe.set_detail_level(level)
 end
 
 function Probe.is_copas()
-    local co = coroutine.running()
-    if not co then return false end
-
-    local copas = get_copas()
-    if copas then
-        if copas.running then return true end
-        if copas._active_threads and copas._active_threads[co] then return true end
-    end
-    return false
+    return CopasRuntime.is_copas()
 end
 
 function Probe.get_mode_tag()

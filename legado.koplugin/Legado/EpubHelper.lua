@@ -138,12 +138,19 @@ M.escape_xml_attr = function(value, quote)
 end
 
 local review_css_module = "Legado.res.review_css"
+local disable_dropcaps_css = require("Legado.res.disable_dropcaps_css")
 
 M.getReviewCss = function()
     local ok, css = pcall(require, review_css_module)
     if not ok then return nil, css end
     if type(css) ~= "string" then return nil, "段评样式模块必须返回字符串" end
     return css
+end
+
+local reader_disable_dropcaps_css = (disable_dropcaps_css:gsub(";", " !important;"))
+
+M.getDisableDropcapsCss = function(for_reader)
+    return for_reader and reader_disable_dropcaps_css or disable_dropcaps_css
 end
 
 M.getUserCssPath = function()
@@ -277,6 +284,7 @@ function EpubExporter:init(options)
     self.description = options.description
     self.cover_path = options.cover_path or self.default_cover
     self.custom_css = options.custom_css or self.default_css
+    self.disable_dropcaps = options.disable_dropcaps == true
     self.chapters = options.chapters or {}
     self.output_path = options.output_path
     self.book_cache_id = options.book_cache_id
@@ -679,6 +687,9 @@ function EpubExporter:packageEpub()
 
         local css_content = self.custom_css
             or readFile(M.addCssRes(), "r")
+        if not self.custom_css and self.disable_dropcaps then
+            css_content = css_content .. "\n" .. M.getDisableDropcapsCss()
+        end
         addFile("OEBPS/Text/resources/legado.css", css_content)
 
         addFile("OEBPS/content.opf", self:createOPF())

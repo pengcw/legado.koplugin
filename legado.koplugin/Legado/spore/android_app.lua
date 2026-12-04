@@ -1,5 +1,4 @@
 local time = require("ui/time")
-local logger = require("logger")
 local Screen = require("device").screen
 local util = require("util")
 local socket_url = require("socket.url")
@@ -21,160 +20,150 @@ function M:init()
     BaseSpec.init(self)
 end
 
+local function buildBookPayload(bookinfo)
+    return {
+        v = os.time(),
+        name = bookinfo.name,
+        author = bookinfo.author or '',
+        bookUrl = bookinfo.bookUrl,
+        origin = bookinfo.origin,
+        originName = bookinfo.originName or '',
+        originOrder = bookinfo.originOrder or 0,
+        durChapterIndex = bookinfo.durChapterIndex or 0,
+        durChapterPos = bookinfo.durChapterPos or 0,
+        durChapterTime = bookinfo.durChapterTime or 0,
+        durChapterTitle = bookinfo.durChapterTitle or '',
+        wordCount = bookinfo.wordCount or '',
+        intro = bookinfo.intro or '',
+        totalChapterNum = bookinfo.totalChapterNum or 0,
+        kind = bookinfo.kind or '',
+        type = bookinfo.type or 0,
+    }
+end
+
+local function buildWsUrl(self, path)
+    local server_address = self.settings and self.settings.server_address or ""
+    local parsed = socket_url.parse(server_address) or {}
+    local ws_scheme = (parsed.scheme == 'http') and 'ws' or 'wss'
+    local default_port = (ws_scheme == 'ws') and 80 or 443
+    local port = (tonumber(parsed.port) or default_port) + 1
+    return string.format("%s://%s:%s%s", ws_scheme, parsed.host or "", port, path)
+end
+
 function M:getBookshelf(callback)
-  return self:handleResponse(function()
-      return self.client:getBookshelf({
-          refresh = 0,
-          v = os.time()
-      })
-  end, callback, {
-    timeouts = {8, 12}
-  }, 'getBookshelf')
+    return self:handleResponse(function()
+        return self.client:getBookshelf({
+            v = os.time()
+        })
+    end, callback, {
+        timeouts = {8, 12}
+    }, 'getBookshelf')
 end
 
 function M:saveBook(bookinfo, callback)
-  if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.name) and H.is_str(bookinfo.origin) and H.is_str(bookinfo.bookUrl) and
-      H.is_str(bookinfo.originName)) then
-      return nil, "输入参数错误"
-  end
+    if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.name) and H.is_str(bookinfo.origin) and H.is_str(bookinfo.bookUrl) and
+        H.is_str(bookinfo.originName)) then
+        return nil, "输入参数错误"
+    end
 
-  return self:handleResponse(function()
-      return self.client:saveBook({
-          v = os.time(),
-          name = bookinfo.name,
-          author = bookinfo.author,
-          bookUrl = bookinfo.bookUrl,
-          origin = bookinfo.origin,
-          originName = bookinfo.originName,
-          originOrder = bookinfo.originOrder or 0,
-          durChapterIndex = bookinfo.durChapterIndex or 0,
-          durChapterPos = bookinfo.durChapterPos or 0,
-          durChapterTime = bookinfo.durChapterTime or 0,
-          durChapterTitle = bookinfo.durChapterTitle or '',
-          wordCount = bookinfo.wordCount or '',
-          intro = bookinfo.intro or '',
-          totalChapterNum = bookinfo.totalChapterNum or 0,
-          kind = bookinfo.kind or '',
-          type = bookinfo.type or 0
-      })
-  end, callback, {
-      timeouts = {10, 12}
-  }, 'saveBook')
+    return self:handleResponse(function()
+        return self.client:saveBook(buildBookPayload(bookinfo))
+    end, callback, {
+        timeouts = {10, 12}
+    }, 'saveBook')
 end
 
 function M:deleteBook(bookinfo, callback)
-  if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.name) and H.is_str(bookinfo.origin) and H.is_str(bookinfo.bookUrl)) then
-      return nil, "输入参数错误"
-  end
+    if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.name) and H.is_str(bookinfo.origin) and H.is_str(bookinfo.bookUrl)) then
+        return nil, "输入参数错误"
+    end
 
-  return self:handleResponse(function()
-      return self.client:deleteBook({
-          v = os.time(),
-          name = bookinfo.name,
-          author = bookinfo.author,
-          bookUrl = bookinfo.bookUrl,
-          origin = bookinfo.origin,
-          originName = bookinfo.originName,
-          originOrder = bookinfo.originOrder or 0,
-          durChapterIndex = bookinfo.durChapterIndex or 0,
-          durChapterPos = bookinfo.durChapterPos or 0,
-          durChapterTime = bookinfo.durChapterTime or 0,
-          durChapterTitle = bookinfo.durChapterTitle or '',
-          wordCount = bookinfo.wordCount or '',
-          intro = bookinfo.intro or '',
-          totalChapterNum = bookinfo.totalChapterNum or 0,
-          kind = bookinfo.kind or '',
-          type = bookinfo.type or 0
-      })
-  end, callback, {
-      timeouts = {6, 8}
-  }, 'deleteBook')
+    return self:handleResponse(function()
+        return self.client:deleteBook(buildBookPayload(bookinfo))
+    end, callback, {
+        timeouts = {6, 8}
+    }, 'deleteBook')
 end
 
 function M:getChapterList(bookinfo, callback)
-  if not (H.is_tbl(bookinfo) and bookinfo.bookUrl) then
-    return nil, "参数错误"
-  end
+    if not (H.is_tbl(bookinfo) and H.is_str(bookinfo.bookUrl)) then
+        return nil, "参数错误"
+    end
 
-  local bookUrl = bookinfo.bookUrl
-  local refresh = bookinfo.refresh == true and 1 or 0
-  return self:handleResponse(function()
-        return self.client:getChapterList({
+    local bookUrl = bookinfo.bookUrl
+    local use_refresh = bookinfo.refresh == true
+    return self:handleResponse(function()
+        local params = {
             url = bookUrl,
-            refresh = refresh,
             v = os.time()
-        })
-  end, callback, {
-    timeouts = {10, 18}
-}, 'getChapterList')
+        }
+        if use_refresh then
+            return self.client:refreshToc(params)
+        end
+        return self.client:getChapterList(params)
+    end, callback, {
+        timeouts = {10, 18}
+    }, 'getChapterList')
 end
 
 function M:getBookContent(chapter, callback)
-  local bookUrl = chapter.bookUrl
+    if not (H.is_tbl(chapter) and H.is_str(chapter.bookUrl) and H.is_num(chapter.chapters_index)) then
+        return nil, 'getBookContent参数错误'
+    end
 
-  local down_chapters_index = chapter.chapters_index
-
-  if not H.is_str(bookUrl) or not H.is_num(down_chapters_index) then
-      return nil, 'getBookContent参数错误'
-  end
-
-  return self:handleResponse(function()
-      return self.client:getBookContent({
-          url = bookUrl,
-          index = down_chapters_index,
-          v = os.time()
-      })
-  end, callback, {
-      timeouts = {18, 25}
-  }, 'getBookContent')
+    return self:handleResponse(function()
+        return self.client:getBookContent({
+            url = chapter.bookUrl,
+            index = chapter.chapters_index,
+            v = os.time()
+        })
+    end, callback, {
+        timeouts = {18, 25}
+    }, 'getBookContent')
 end
 
 function M:refreshBookContent(chapter, callback)
-  local bookUrl = chapter.bookUrl
+    if not (H.is_tbl(chapter) and H.is_str(chapter.bookUrl) and H.is_num(chapter.chapters_index)) then
+        return nil, '刷新章节出错'
+    end
 
-  local down_chapters_index = chapter.chapters_index
-
-  if not H.is_str(bookUrl) or not H.is_num(down_chapters_index) then
-      return nil, '刷新章节出错'
-  end
-
-  return self:handleResponse(function()
-          return self.client:refreshToc({
-              url = bookUrl,
-              v = os.time()
-          })
-      end, callback, {
-          timeouts = {10, 20}
-      }, 'refreshBookContent')
+    return self:handleResponse(function()
+        return self.client:refreshToc({
+            url = chapter.bookUrl,
+            v = os.time()
+        })
+    end, callback, {
+        timeouts = {10, 20}
+    }, 'refreshBookContent')
 end
 
 function M:saveBookProgress(chapter, callback)
-  if not (H.is_str(chapter.name) and H.is_str(chapter.bookUrl)) then
-      return nil, '参数错误'
-  end
-  local chapters_index = chapter.chapters_index
+    if not (H.is_tbl(chapter) and H.is_str(chapter.name) and H.is_str(chapter.bookUrl) and H.is_num(chapter.chapters_index)) then
+        return nil, '参数错误'
+    end
+    local chapters_index = chapter.chapters_index
 
-  return self:handleResponse(function()
-      local timestamp = os.time()
-      return self.client:saveBookProgress({
-          name = chapter.name,
-          author = chapter.author or '',
-          durChapterPos = 0,
-          durChapterIndex = chapters_index,
-          durChapterTime = timestamp * 1000,
-          durChapterTitle = chapter.title or '',
-          index = chapters_index,
-          url = chapter.bookUrl,
-          v = timestamp,
-      })
-  end, callback, {
-      timeouts = {5, 8}
-  }, 'saveBookProgress')
+    return self:handleResponse(function()
+        local timestamp = os.time()
+        return self.client:saveBookProgress({
+            name = chapter.name,
+            author = chapter.author or '',
+            durChapterPos = 0,
+            durChapterIndex = chapters_index,
+            durChapterTime = timestamp * 1000,
+            durChapterTitle = chapter.title or '',
+            index = chapters_index,
+            url = chapter.bookUrl,
+            v = timestamp,
+        })
+    end, callback, {
+        timeouts = {5, 8}
+    }, 'saveBookProgress')
 end
 
 function M:getProxyCoverUrl(coverUrl)
     if not H.is_str(coverUrl) then return coverUrl end
-    local server_address = self.settings.server_address
+    local server_address = self.settings and self.settings.server_address or ""
     local proxy_cover = table.concat({server_address, '/cover?path=', util.urlEncode(coverUrl)})
     local is_http = coverUrl:match("^%s*[hH][tT][tT][pP][sS]?://") ~= nil
     if is_http then
@@ -187,12 +176,12 @@ function M:getProxyImageUrl(bookUrl, img_src)
     bookUrl = H.is_str(bookUrl) and bookUrl or ""
     img_src = H.is_str(img_src) and img_src or ""
     local width = Screen:getWidth() or 800
-    local server_address = self.settings.server_address
+    local server_address = self.settings and self.settings.server_address or ""
 
-    local res_img_src = table.concat({server_address, '/image?url=', util.urlEncode(bookUrl), '&path=',
-    util.urlEncode(img_src), '&width=', width})
-
-    return res_img_src
+    return table.concat({
+        server_address, '/image?url=', util.urlEncode(bookUrl),
+        '&path=', util.urlEncode(img_src), '&width=', width
+    })
 end
 
 function M:getProxyEpubUrl(_bookUrl, htmlUrl)
@@ -200,8 +189,7 @@ function M:getProxyEpubUrl(_bookUrl, htmlUrl)
 end
 
 function M:getAvailableBookSource(options, on_finish, on_chunk)
-    if not (H.is_tbl(options) and H.is_str(options.book_url) and
-        options.name) then
+    if not (H.is_tbl(options) and H.is_str(options.book_url) and options.name) then
         if H.is_func(on_finish) then on_finish(false, '获取可用书源参数错误') end
         return nil
     end
@@ -249,7 +237,17 @@ function M:getAvailableBookSource(options, on_finish, on_chunk)
 end
 
 function M:changeBookSource(new_book_source, callback)
-    return self:saveBook(new_book_source, callback)
+    if not H.is_tbl(new_book_source) then return nil, "输入参数错误" end
+    local target = {}
+    for k, v in pairs(new_book_source) do
+        target[k] = v
+    end
+    target.bookUrl = new_book_source.newUrl or new_book_source.bookUrl
+    target.origin = new_book_source.bookSourceUrl or new_book_source.origin
+    if not H.is_str(target.originName) then
+        target.originName = target.origin or ""
+    end
+    return self:saveBook(target, callback)
 end
 
 function M:getBookSourcesList(callback)
@@ -285,32 +283,14 @@ function M:getReplaceRules(callback)
     end, function(response)
         local data, err_msg = decode_table_data(response, "getReplaceRules")
         if not data then
-            if callback then callback({type="ERROR", message=err_msg}) end
+            if callback then callback({type = "ERROR", message = err_msg}) end
             return nil, err_msg
         end
-        if callback then callback({type="SUCCESS", body=data}) end
+        if callback then callback({type = "SUCCESS", body = data}) end
         return data
     end, {
         timeouts = {20, 30},
-    }, 'getReplaceRules')
-end
-
-function M:getTxtTocRules(callback)
-    return self:handleResponse(function()
-        return self.client:getTxtTocRules({
-            v = os.time()
-        })
-    end, function(response)
-        local data, err_msg = decode_table_data(response, "getTxtTocRules")
-        if not data then
-            if callback then callback({type="ERROR", message=err_msg}) end
-            return nil, err_msg
-        end
-        if callback then callback({type="SUCCESS", body=data}) end
-        return data
-    end, {
-        timeouts = {20, 30},
-    }, 'getTxtTocRules')
+    }, "getReplaceRules")
 end
 
 function M:getBookSourcesExploreUrl(bookSourceUrl, callback)
@@ -353,20 +333,27 @@ function M:searchBookMulti(options, on_chunk, on_finish)
         return nil
     end
 
-    local Task = require("Legado.task.v2")
-    local parsed = socket_url.parse(self.settings.server_address)
-    local ws_scheme = (parsed.scheme == 'http') and 'ws' or 'wss'
-    local default_port = (ws_scheme == 'ws') and 80 or 443
-    parsed.port = (parsed.port or default_port) + 1
-    local ws_server_address = string.format("%s://%s:%s%s", ws_scheme, parsed.host, parsed.port, "/searchBook")
+    local allowed
+    if H.is_tbl(options.book_source_urls) and #options.book_source_urls > 0 then
+        allowed = {}
+        local count = 0
+        for _, url in ipairs(options.book_source_urls) do
+            if H.is_str(url) and url ~= "" then
+                allowed[url] = true
+                count = count + 1
+            end
+        end
+        if count == 0 then
+            if H.is_func(on_finish) then on_finish(false, "没有启用的书源") end
+            return nil
+        end
+    end
 
-    local timeout = options and options.timeout or 60
+    local Task = require("Legado.task.v2")
+    local ws_server_address = buildWsUrl(self, "/searchBook")
 
     local task = Task.spawn(function(ctx)
         local WS = require("Legado.websocket.client_copas")
-        local JSON = require("json")
-        local bookutil = require("Legado.spore.bookutil")
-
         local deduplication = {}
         local ws_finished = false
         local ws_error = nil
@@ -384,7 +371,8 @@ function M:searchBookMulti(options, on_chunk, on_finish)
                     for _, v in ipairs(parsed_body) do
                         if type(v) == "table" and type(v.name) == "string" and v.name ~= "" and type(v.bookUrl) == "string" and v.bookUrl ~= "" then
                             local deduplication_key = table.concat({v.origin or v.bookSourceUrl or "", v.name, v.author or ""}, "|||")
-                            if not deduplication[deduplication_key] and bookutil.filter_search(v, search_text, is_exact_search, options) then
+                            if (not allowed or allowed[v.origin or v.bookSourceUrl]) and not deduplication[deduplication_key]
+                                    and bookutil.filter_search(v, search_text, is_exact_search, options) then
                                 table.insert(chunk, v)
                                 deduplication[deduplication_key] = true
                             end
@@ -395,7 +383,7 @@ function M:searchBookMulti(options, on_chunk, on_finish)
                     end
                 end
             end,
-            on_close = function(clean, code, reason)
+            on_close = function()
                 ws_finished = true
             end,
             on_error = function(err)
@@ -425,12 +413,11 @@ function M:searchBookMulti(options, on_chunk, on_finish)
     end
 
     if H.is_func(on_finish) then
-        task:on("done", function(ok, res, state)
+        task:on("done", function(ok, res)
             if ok then
                 on_finish(true, nil)
             else
-                local Error = require("Legado.Helper.Error")
-                local err_msg = Error.extract_message(res)
+                local err_msg = errHandler.extract_message(res)
                 on_finish(false, err_msg)
             end
         end)
@@ -446,96 +433,85 @@ end
 M.searchBook = M.searchBookMulti
 
 function M:_searchBookSocket(search_text, filter, timeout)
-  if not (H.is_str(search_text) and search_text ~= '') then
-      return nil, "输入参数错误"
-  end
+    if not (H.is_str(search_text) and search_text ~= '') then
+        return nil, "输入参数错误"
+    end
 
-  timeout = timeout or 60
+    timeout = timeout or 60
 
-  local is_exact_search = false
-  if string.sub(search_text, 1, 1) == '=' then
-      search_text = string.sub(search_text, 2)
-      is_exact_search = true
-  end
+    local is_exact_search = false
+    if string.sub(search_text, 1, 1) == '=' then
+        search_text = string.sub(search_text, 2)
+        is_exact_search = true
+    end
 
-  local websocket = require('Legado/websocket')
-  local errHandler = require("Legado.Helper.Error")
+    local websocket = require('Legado/websocket')
+    local key_json = JSON.encode({ key = search_text })
+    local client = websocket.client.sync({ timeout = 3 })
 
-  local key_json = JSON.encode({
-      key = search_text
-  })
+    local ws_server_address = buildWsUrl(self, "/searchBook")
+    local t_start = Probe.start("Spore", "WS_SEARCH", ws_server_address, string.format("(timeout: %ds)", timeout))
 
-  local client = websocket.client.sync({
-      timeout = 3
-  })
+    local ok, err = client:connect(ws_server_address)
+    if not ok then
+        err = errHandler.map_message(err)
+        Probe.fail("Spore", "WS_SEARCH", ws_server_address, t_start, "连接失败: " .. tostring(err))
+        return nil, "请求失败：" .. tostring(err)
+    end
 
-  local parsed = socket_url.parse(self.settings.server_address)
-  local ws_scheme = (parsed.scheme == 'http') and 'ws' or 'wss'
-  local default_port = (ws_scheme == 'ws') and 80 or 443
-  parsed.port = (parsed.port or default_port) + 1
-  local ws_server_address = string.format("%s://%s:%s%s", ws_scheme, parsed.host, parsed.port, "/searchBook")
-  local t_start = Probe.start("Spore", "WS_SEARCH", ws_server_address, string.format("(timeout: %ds)", timeout))
-
-  local ok, err = client:connect(ws_server_address)
-  if not ok then
-      err = errHandler.map_message(err)
-      Probe.fail("Spore", "WS_SEARCH", ws_server_address, t_start, "连接失败: " .. tostring(err))
-      return nil, "请求失败：" .. tostring(err)
-  end
-
-  if client.sock and client.sock.settimeout then
-      client.sock:settimeout(timeout)
-  end
+    if client.sock and client.sock.settimeout then
+        client.sock:settimeout(timeout)
+    end
 
     local function filter_even(book)
         return bookutil.filter_search(book, search_text, is_exact_search, filter)
     end
 
-  client:send(key_json)
-  local result
-  ok, result = errHandler.pcall(function()
-      local response = {}
-      local start_time = time.now()
-      local deduplication = {}
+    client:send(key_json)
+    local result
+    ok, result = errHandler.pcall(function()
+        local response = {}
+        local start_time = time.now()
+        local deduplication = {}
 
-      while true do
-          local response_body = client:receive()
-          if not response_body then break end
+        while true do
+            local response_body = client:receive()
+            if not response_body then break end
 
-          if time.since(start_time) > time.s(timeout) then
-              break
-          end
+            if time.since(start_time) > time.s(timeout) then
+                break
+            end
 
-          local ok_decode, parsed_body = pcall(JSON.decode, response_body)
-          if ok_decode and type(parsed_body) == 'table' and #parsed_body > 0 then
-              for _, v in ipairs(parsed_body) do
-                if H.is_tbl(v) and H.is_str(v.name) and v.name ~= "" and H.is_str(v.bookUrl) and v.bookUrl ~= "" then
-                    local deduplication_key = table.concat({v.origin or v.bookSourceUrl or "", v.name, v.author or ""}, "|||")
-                    if not deduplication[deduplication_key] and filter_even(v) then
-                        table.insert(response, v)
-                        deduplication[deduplication_key] = true
+            local ok_decode, parsed_body = pcall(JSON.decode, response_body)
+            if ok_decode and type(parsed_body) == 'table' and #parsed_body > 0 then
+                for _, v in ipairs(parsed_body) do
+                    if H.is_tbl(v) and H.is_str(v.name) and v.name ~= "" and H.is_str(v.bookUrl) and v.bookUrl ~= "" then
+                        local deduplication_key = table.concat({v.origin or v.bookSourceUrl or "", v.name, v.author or ""}, "|||")
+                        if not deduplication[deduplication_key] and filter_even(v) then
+                            table.insert(response, v)
+                            deduplication[deduplication_key] = true
+                        end
                     end
-                 end
-              end
-          end
-      end
-      deduplication = nil
-      return response
-  end)
+                end
+            end
+        end
+        deduplication = nil
+        return response
+    end)
 
-  pcall(function()
-      client:close()
-  end)
+    pcall(function()
+        client:close()
+    end)
 
-  if not ok then
-      Probe.fail("Spore", "WS_SEARCH", ws_server_address, t_start, result)
-      return nil, 'ws返回数据出错：' .. tostring(result)
-  end
+    if not ok then
+        Probe.fail("Spore", "WS_SEARCH", ws_server_address, t_start, result)
+        return nil, 'ws返回数据出错：' .. tostring(result)
+    end
 
-  local count_str = (H.is_tbl(result) and #result > 0) and string.format("%d books", #result) or "0 books"
-  Probe.done("Spore", "WS_SEARCH", ws_server_address, t_start, "200 OK", count_str)
+    local count_str = (H.is_tbl(result) and #result > 0) and string.format("%d books", #result) or "0 books"
+    Probe.done("Spore", "WS_SEARCH", ws_server_address, t_start, "200 OK", count_str)
 
-  return result
+    return result
 end
 
 local BOOK_SOURCE_DEBUG_SYMBOLS = { "┌", "└", "︽", "⇒", "◇", "≡", "︾" }
@@ -626,11 +602,7 @@ function M:searchBookSingle(options)
     local websocket = require('Legado/websocket')
     local socket = require("socket")
 
-    local parsed = socket_url.parse(self.settings.server_address)
-    local ws_scheme = (parsed.scheme == 'http') and 'ws' or 'wss'
-    local default_port = (ws_scheme == 'ws') and 80 or 443
-    parsed.port = (parsed.port or default_port) + 1
-    local ws_addr = string.format("%s://%s:%s%s", ws_scheme, parsed.host, parsed.port, "/bookSourceDebug")
+    local ws_addr = buildWsUrl(self, "/bookSourceDebug")
     local t_start = Probe.start("Spore", "WS_DEBUG", ws_addr, string.format("(timeout: %ds)", timeout))
 
     local client = websocket.client.sync({ timeout = 3 })

@@ -27,6 +27,17 @@ function HtmlDialog:init()
         width = content_width,
     }
     self.buttons = {{{text = "关闭", callback = function() self:onClose() end}}}
+    if self.navigation then
+        local function navigation_button(text, callback)
+            return {text = text, enabled = callback ~= nil, callback = function()
+                if callback then callback(self) end
+            end}
+        end
+        table.insert(self.buttons, 1, {
+            navigation_button("上一条", self.navigation.previous),
+            navigation_button("下一条", self.navigation.next),
+        })
+    end
     local buttons = ButtonTable:new{
         width = content_width,
         buttons = self.buttons,
@@ -85,6 +96,7 @@ function HtmlDialog:onClose()
 end
 
 function HtmlDialog:onCloseWidget()
+    self.closed = true
     UIManager:setDirty(nil, function() return "ui", self.movable.dimen end)
 end
 
@@ -96,8 +108,8 @@ function HtmlDialog:onScrollDown()
     return self.html_widget:onScrollDown()
 end
 
-function M.show(preview)
-    local dialog = HtmlDialog:new{preview = preview}
+function M.show(preview, navigation)
+    local dialog = HtmlDialog:new{preview = preview, navigation = navigation}
     UIManager:show(dialog)
     return dialog
 end

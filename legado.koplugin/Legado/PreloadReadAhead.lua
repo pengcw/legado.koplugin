@@ -3,6 +3,7 @@ local util = require("util")
 local H = require("Legado/Helper")
 local FS = require("Legado.Helper.FS")
 local Probe = require("Legado.Helper.Probe")
+local Error = require("Legado.Helper.Error")
 local TaskQueueV2 = require("Legado.task.v2")
 local RateGate = require("Legado.task.v2.RateGate")
 
@@ -144,7 +145,12 @@ function M:ensure(chapter, allow_debounce)
         return
     end
 
-    if self:_isEpubDirtyChapter(chapter) then
+    local task = self:_getActiveTask(chapter)
+    local buffered
+    if task and task._flush_buffered_chapter then
+        buffered = task._flush_buffered_chapter(chapter.chapters_index)
+    end
+    if buffered == nil and self:_isEpubDirtyChapter(chapter) then
         Probe.eventf("Preload", "当前章命中待刷新正文", nil, "book_id=%s idx=%s",
             tostring(chapter.book_cache_id), tostring(chapter.chapters_index))
         if self.host.hide_chapter_loading then
@@ -157,7 +163,7 @@ function M:ensure(chapter, allow_debounce)
     local target = tonumber(settings.preload_chapters) or 4
     if chapter.cacheExt == "cbz" then target = 1 end
     local budget = self:getWindowBudget(chapter, target)
-    local task = budget.task
+    task = budget.task
     local task_context = task and task._probe_context or nil
     local current_index = tonumber(chapter.chapters_index)
     local current_pending = task and self:_isChapterPending(task, current_index)
@@ -171,6 +177,7 @@ function M:ensure(chapter, allow_debounce)
             self.host.show_chapter_loading(chapter)
         end
         if current_pending then
+            if task._prioritize_chapter then task._prioritize_chapter(current_index) end
             Probe.eventf("Preload", "复用当前章补救任务", task_context,
                 "book_id=%s idx=%s", tostring(chapter.book_cache_id), tostring(current_index))
             return
@@ -182,7 +189,7 @@ function M:ensure(chapter, allow_debounce)
         return
     end
 
-    if not self:_isEpubDirtyChapter(chapter) and self.host.hide_chapter_loading then
+    if buffered == nil and not self:_isEpubDirtyChapter(chapter) and self.host.hide_chapter_loading then
         self.host.hide_chapter_loading(chapter)
     end
 
@@ -269,14 +276,22 @@ function M:start(chapter, future_need)
     local settings = self.host.get_settings()
     local configured_processes = self.host.normalize_download_threads(settings.download_threads)
     local process_count = math.min(configured_processes, 2, #tasks)
-    local chapter_timeout = self.host.is_comic(chapter.book_cache_id) and 120 or 20
+    local is_comic = self.host.is_comic(chapter.book_cache_id)
+    local chapter_timeout = is_comic and 600 or 20
+    local chapter_idle_timeout = is_comic and 90 or nil
     local limit, interval_ms = RateGate.parse(concurrent_rate)
     if type(rate_key) == "string" and rate_key ~= "" and limit then
         local wait_windows = math.ceil(process_count / limit)
-        chapter_timeout = chapter_timeout + math.ceil(wait_windows * interval_ms / 1000)
+        local extra_wait = math.ceil(wait_windows * interval_ms / 1000)
+        chapter_timeout = chapter_timeout + extra_wait
+        if chapter_idle_timeout then chapter_idle_timeout = chapter_idle_timeout + extra_wait end
     end
     local lock_ttl = math.max(180, chapter_timeout * math.ceil(#tasks / process_count) + 60)
-    pcall(self.host.set_task_lock, tasks, true, lock_ttl, batch_id)
+    local ok_lock, locked = pcall(self.host.set_task_lock, tasks, true, lock_ttl, batch_id)
+    if not ok_lock or not locked then
+        Probe.fail("Preload", "预读章节加锁失败", format_chapter_desc(chapter), nil, tostring(locked), probe_context)
+        return
+    end
     local t_batch_start = Probe.start("Preload", "启动V2预读批次", format_chapter_desc(chapter), function()
         return string.format("共%d章 (processes=%d, timeout=%ds, mode=process)",
             #tasks, process_count, chapter_timeout)
@@ -319,6 +334,10 @@ function M:start(chapter, future_need)
             return self.host.download_chapter(download_chapter, {
                 auto_pack_cbz = true,
                 check_running = function() return ctx.is_cancelled() end,
+                on_progress = function(done, total)
+                    ctx.progress(total and total > 0 and (done / total) or 0,
+                        string.format("%s:%d/%d", tostring(download_chapter.chapters_index), done, total))
+                end,
                 acquire_request = function()
                     if not RateGate.parse(concurrent_rate) then return true end
                     return ctx.acquire_rate_limit(rate_key, concurrent_rate)
@@ -342,6 +361,7 @@ function M:start(chapter, future_need)
         engine = "process",
         concurrency = process_count,
         timeout = chapter_timeout,
+        idle_timeout = chapter_idle_timeout,
         on_item = function(index, success, result)
             local task = batch_group.task
             if task:is_cancelled() then return end
@@ -357,6 +377,17 @@ function M:start(chapter, future_need)
         end,
     })
     local task = batch_group.task
+    task._chapter_progress = {}
+    task:on("progress", function(_, msg)
+        if type(msg) ~= "string" then return end
+        local idx_str, done_str, total_str = msg:match("^([^:]+):(%d+)/(%d+)$")
+        local idx = tonumber(idx_str)
+        if idx then
+            local info = { done = tonumber(done_str), total = tonumber(total_str) }
+            task._chapter_progress[idx] = info
+            task:emit("chapter_progress", { chapters_index = idx, done = info.done, total = info.total })
+        end
+    end)
     Probe.eventf("Preload", "启动章节进程", probe_context,
         "workers=%d tasks=%d engine=process_batch", process_count, #tasks)
 
@@ -367,26 +398,36 @@ function M:start(chapter, future_need)
     task._end_idx = plan.end_idx
     task._probe_context = probe_context
     task._pending_chapter_indexes = {}
-    for _, pending_chapter in ipairs(tasks) do
-        task._pending_chapter_indexes[pending_chapter.chapters_index] = true
+    local chapter_tasks = {}
+    for i, pending_chapter in ipairs(tasks) do
+        local chapter_index = pending_chapter.chapters_index
+        task._pending_chapter_indexes[chapter_index] = true
+        chapter_tasks[chapter_index] = batch_group.tasks[i]
+    end
+    task._prioritize_chapter = function(chapter_index)
+        return TaskQueueV2.prioritize(chapter_tasks[chapter_index])
     end
     self.state._preload_task = task
+    if self.host.notify_footer_status then
+        self.host.notify_footer_status(chapter.book_cache_id)
+    end
 
     local pending_updates = {}
     local book_cache_id = tasks[1] and tasks[1].book_cache_id
     local book_name = tasks[1] and tasks[1].name
 
-    local function flush_pending_updates(reason)
-        if next(pending_updates) == nil then return false end
-
+    local function flush_pending_updates(reason, only_index)
         local batch_map = {}
         local pending_count = 0
         local inject_bytes = 0
         for chapter_index, raw in pairs(pending_updates) do
-            batch_map[chapter_index] = raw
-            pending_count = pending_count + 1
-            inject_bytes = inject_bytes + #(raw or "")
+            if only_index == nil or chapter_index == only_index then
+                batch_map[chapter_index] = raw
+                pending_count = pending_count + 1
+                inject_bytes = inject_bytes + #raw
+            end
         end
+        if pending_count == 0 then return nil end
         Probe.eventf("Preload", "提交注入批次", probe_context,
             "reason=%s chapters=%d bytes=%s",
             tostring(reason), pending_count, Probe.format_bytes(inject_bytes))
@@ -421,6 +462,12 @@ function M:start(chapter, future_need)
                 "chapters=%d", pending_count)
         end
         return inject_ok
+    end
+
+    task._flush_buffered_chapter = function(chapter_index)
+        if pending_updates[chapter_index] then
+            return flush_pending_updates("current_chapter", chapter_index)
+        end
     end
 
     task:on("chapter_done", function(data)
@@ -503,8 +550,9 @@ function M:start(chapter, future_need)
         local is_current = current_reading and data.chapter
             and current_reading.book_cache_id == data.chapter.book_cache_id
             and current_reading.chapters_index == data.chapter.chapters_index
-        local reason = tostring(data.err or ""):find("源站返回正文内容为空") and "源站正文为空" or "下载失败"
         if is_current then
+            local detail = Error.extract_message(data.err)
+            local reason = detail:find("源站返回正文内容为空", 1, true) and detail or "下载失败"
             local message = string.format("《%s》%s，请尝试换源或刷新", tostring(data.chapter.title or "当前章节"), reason)
             Probe.done("Chapter", "提示正文异常", format_chapter_desc(data.chapter), data.t_start, "NOTICE_POPUP", message, nil, probe_context)
             if self.host.hide_chapter_loading then
@@ -526,6 +574,9 @@ function M:start(chapter, future_need)
         end
         pcall(self.host.set_task_lock, tasks, false, nil, batch_id)
         task._pending_chapter_indexes = nil
+        if self.host.notify_footer_status then
+            self.host.notify_footer_status(chapter.book_cache_id)
+        end
     end
 
     task:on("done", cleanup)

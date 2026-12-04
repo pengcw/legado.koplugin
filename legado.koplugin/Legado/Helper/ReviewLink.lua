@@ -148,10 +148,26 @@ local function select_action(actions, compact, id)
     return action
 end
 
-function M.read_action(html, id, context)
+function M.read_action(html, id, context, with_neighbors)
     if type(id) ~= "number" or id < 1 or id % 1 ~= 0 or id > MAX_ACTIONS then return end
     local actions, compact = decode_actions(html, context)
-    return select_action(actions, compact, id)
+    local action = select_action(actions, compact, id)
+    if not action or not with_neighbors then return action end
+
+    local neighbors = {}
+    for previous = id - 1, 1, -1 do
+        if select_action(actions, compact, previous) then
+            neighbors.previous = previous
+            break
+        end
+    end
+    for next_id = id + 1, #actions do
+        if select_action(actions, compact, next_id) then
+            neighbors.next = next_id
+            break
+        end
+    end
+    return action, neighbors
 end
 
 function M.epub_links(html, context)

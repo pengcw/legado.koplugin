@@ -1,17 +1,19 @@
 local UIManager = require("ui/uimanager")
-local ButtonDialog = require("ui/widget/buttondialog")
+local Blitbuffer = require("ffi/blitbuffer")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local FrameContainer = require("ui/widget/container/framecontainer")
+local TitleBar = require("ui/widget/titlebar")
 local InputDialog = require("ui/widget/inputdialog")
 local ScrollHtmlWidget = require("ui/widget/scrollhtmlwidget")
-local Size = require("ui/size")
-local Screen = require("device").screen
+local VerticalGroup = require("ui/widget/verticalgroup")
 local MessageBox = require("Legado/MessageBox")
-local M = {}
-M.UNSUPPORTED_MESSAGE = "交互浏览需 KOReader 2025.06.1+"
+local Device = require("device")
+local Screen = Device.screen
+local Size = require("ui/size")
+local TitleBarActions = require("Legado.Helper.TitleBarActions")
+local FocusManager = require("ui/widget/focusmanager")
+local M = FocusManager:extend{modal = true}
 
-function M.is_supported()
-    return type(ButtonDialog.addWidget) == "function"
-        and type(ButtonDialog.getAddedWidgetAvailableWidth) == "function"
-end
 local ACTION_CSS = [[
 img { display: block; }
 .legado-input, .legado-click {
@@ -38,122 +40,210 @@ a { text-decoration: underline !important; }
 }
 ]]
 
+function M:init()
+    local next_snapshot = self.snapshot
+    self.revision, self.actions, self.pending = next_snapshot.revision, {}, false
+    for _, action in ipairs(next_snapshot.actions) do self.actions[action.uri] = action end
+    self.width = math.floor(math.min(Screen:getWidth(), Screen:getHeight()) * 0.95)
+    local pad = Size.padding.default
+    local inset = pad + Size.border.window
+    self.content_width = self.width - 2 * inset
+    self.title_bar = TitleBar:new{
+        width = self.content_width, title = next_snapshot.title or "网页交互", align = "left", show_parent = self,
+        right_icon = "close", right_icon_tap_callback = function() self:finish("cancel") end, right_icon_allow_flash = false,
+    }
+    TitleBarActions.apply(self, {{icon = "check", callback = function() self:finish("finish") end}})
+    self.available_height = Screen:getHeight() - self.title_bar:getSize().h - 2 * inset - Screen:scaleBySize(16)
+    if Device:hasKeys() then
+        self.key_events.Close = {{Device.input.group.Back}}
+        self.key_events.Press = {{"Press"}, {"Enter"}}
+        self.layout = self.title_bar:generateHorizontalLayout()
+        if Device:hasDPad() then self:moveFocusTo(1, 1) end
+    end
+    if Device:isTouchDevice() then
+        self.ges_events.TapOutside = {require("ui/gesturerange"):new{ges = "tap", range = Screen:getSize()}}
+    end
+    self.content = ScrollHtmlWidget:new{
+        html_body = next_snapshot.html,
+        css = ACTION_CSS .. "\n" .. (next_snapshot.css or "") .. "\n"
+            .. string.format(DISPLAY_CSS, Screen:scaleBySize(20)),
+        is_xhtml = false,
+        width = self.content_width,
+        height = math.max(1, math.min(math.floor(Screen:getHeight() * 0.75), self.available_height)),
+        default_font_size = Screen:scaleBySize(20),
+        dialog = self,
+        parent = self,
+        not_focusable = true,
+        html_link_tapped_callback = function(link) self:activate(link) end,
+        html_resource_directory = next_snapshot.resource_directory,
+    }
+    self.content.htmlbox_widget.onTapText = function(box, _, gesture)
+        local pos = box:getPosFromAbsPos(gesture.pos)
+        local link = pos and box:getLinkByPosition(pos)
+        if link and self.actions[link.uri] then self:activate(link); return true end
+    end
+    self.frame = FrameContainer:new{
+        background = Blitbuffer.COLOR_WHITE, padding = Size.padding.default,
+        bordersize = Size.border.window, margin = 0,
+        VerticalGroup:new{align = "left", self.title_bar, self.content},
+    }
+    self[1] = CenterContainer:new{dimen = Screen:getSize(), self.frame}
+end
+
+function M:onTapOutside(_, ges)
+    if ges.pos:notIntersectWith(self.frame.dimen) then return self:onClose() end
+end
+function M:onClose() self:finish("cancel"); return true end
+function M:visibleActions()
+    local box = self.content.htmlbox_widget
+    local page = box.document:openPage(box.page_number)
+    local links = {}
+    for _, link in ipairs(page:getPageLinks()) do
+        if self.actions[link.uri] then links[#links + 1] = link end
+    end
+    page:close()
+    table.sort(links, function(a, b)
+        if a.y0 ~= b.y0 then return a.y0 < b.y0 end
+        return a.x0 < b.x0
+    end)
+    return links
+end
+
+function M:focusLink(links, index)
+    if not links[index] then return false end
+    self:getFocusItem():onUnfocus()
+    self.link_page = self.content.htmlbox_widget.page_number
+    self.link_focus = {index = index, link = links[index]}
+    return true
+end
+
+function M:onFocusMove(args)
+    local box = self.content.htmlbox_widget
+    local active = self.link_page == box.page_number and self.link_focus
+    if args[2] ~= 0 or active then
+        local links = self:visibleActions()
+        local step = args[2] ~= 0 and args[2] or args[1]
+        local i = active and active.index or (step > 0 and 0 or #links + 1)
+        if self:focusLink(links, i + step) then
+            UIManager:setDirty(self, "fast")
+            return true
+        elseif self.link_focus then
+            self.link_focus = nil
+            self:getFocusItem():onFocus()
+            UIManager:setDirty(self, "fast")
+            return true
+        end
+    end
+    self.link_focus = nil
+    return FocusManager.onFocusMove(self, args)
+end
+
+function M:paintTo(bb, x, y)
+    FocusManager.paintTo(self, bb, x, y)
+    local box = self.content.htmlbox_widget
+    if self.link_focus and self.link_page == box.page_number then
+        local r = self.link_focus.link
+        bb:paintBorder(box.dimen.x + math.floor(r.x0), box.dimen.y + math.floor(r.y0),
+            math.max(1, math.ceil(r.x1 - r.x0)), math.max(1, math.ceil(r.y1 - r.y0)), Size.line.medium)
+    end
+end
+
+function M:onPress()
+    if self.link_focus and self.link_page == self.content.htmlbox_widget.page_number then
+        self:activate(self.link_focus.link)
+    else
+        self:getFocusItem():onTapSelect()
+    end
+    return true
+end
+function M:onShow() UIManager:setDirty(self, function() return "ui", self.frame.dimen end) end
+function M:onCloseWidget() UIManager:setDirty(nil, "ui", self.frame.dimen) end
+
+function M:activate(link)
+    local action = self.actions[link.uri]
+    if self.closed or self.editor or not action then return end
+    if action.kind == "click" then
+        self.actions, self.pending = {}, true
+        MessageBox:notice("已点击，正在处理")
+        self.emit({kind = "click", revision = self.revision, uri = action.uri})
+        return
+    end
+    if action.kind ~= "input" then return end
+    local opened_revision = self.revision
+    local input
+    input = InputDialog:new{
+        title = action.label or (action.password and "输入密码" or "输入内容"),
+        input_hint = action.hint,
+        input = action.value or "",
+        text_type = action.password and "password" or nil,
+        allow_newline = action.multiline == true,
+        use_available_height = action.multiline == true,
+        buttons = {{
+            {text = "取消", callback = function()
+                if self.editor == input then self:closeEditor() end
+            end},
+            {text = "确认", callback = function()
+                if self.closed or self.editor ~= input or opened_revision ~= self.revision then return end
+                local value = input:getInputText()
+                if action.inputType == "color" and not value:match("^#%x%x%x%x%x%x$") then
+                    MessageBox:notice("请输入六位颜色代码，如 #aabbcc")
+                    return
+                end
+                self:closeEditor()
+                self.actions, self.pending = {}, true
+                MessageBox:notice("输入已提交，正在处理")
+                self.emit({kind = "input", revision = self.revision, uri = action.uri, value = value})
+            end},
+        }},
+    }
+    self.editor = input
+    UIManager:show(input)
+    input:onShowKeyboard()
+end
+
+function M:closeEditor()
+    if self.editor then UIManager:close(self.editor); self.editor = nil end
+end
+
+function M:close()
+    if self.closed then return end
+    self.closed = true
+    self:closeEditor()
+    UIManager:close(self)
+end
+
+function M:finish(kind)
+    if self.closed or (kind == "finish" and self.pending) then return end
+    self:close()
+    self.emit({kind = kind, revision = self.revision})
+end
+
+function M:update(snapshot)
+    if self.closed or snapshot.revision <= self.revision then return false end
+    local box = self.content.htmlbox_widget
+    local active = self.link_page == box.page_number and self.link_focus
+    local ratio = box.page_count > 1 and (box.page_number - 1) / box.page_count or 0
+    self:closeEditor()
+    if self.pending then MessageBox:notice("操作已处理，页面已更新") end
+    self[1]:free()
+    self.snapshot, self.link_focus = snapshot, nil
+    self:init()
+    if ratio > 0 then self.content:scrollToRatio(ratio) end
+    if Device:hasDPad() then
+        local links = self:visibleActions()
+        self:focusLink(links, math.min(active and active.index or 1, #links))
+    end
+    UIManager:setDirty("all", "ui")
+    if (snapshot.image_failures or 0) > 0 then MessageBox:notice("部分图片加载失败，请重试") end
+    return true
+end
+
 function M.show(snapshot, emit)
-    if not M.is_supported() then
-        return nil, M.UNSUPPORTED_MESSAGE
-    end
-    local page = {closed = false}
-    local actions, revision, dialog, editor, content
-    local pending = false
-    local function close_editor()
-        if editor then UIManager:close(editor); editor = nil end
-    end
-    function page:close()
-        if self.closed then return end
-        self.closed = true
-        close_editor()
-        if dialog then UIManager:close(dialog); dialog = nil end
-    end
-    local function finish(kind)
-        if page.closed or (kind == "finish" and pending) then return end
-        page:close()
-        emit({kind = kind, revision = revision})
-    end
-    function page:update(next_snapshot)
-        if self.closed then return false end
-        if revision and next_snapshot.revision <= revision then return false end
-        local previous_box = content and content.htmlbox_widget
-        local previous_ratio = previous_box
-            and (previous_box.page_number - 1) / previous_box.page_count or 0
-        close_editor()
-        if dialog then UIManager:close(dialog) end
-        if pending then MessageBox:notice("操作已处理，页面已更新") end
-        revision, actions, pending = next_snapshot.revision, {}, false
-        for _, action in ipairs(next_snapshot.actions) do actions[action.uri] = action end
-        local screen_height = Screen:getHeight()
-        dialog = ButtonDialog:new{
-            title = next_snapshot.title or "网页交互",
-            width = math.floor(math.min(Screen:getWidth(), screen_height) * 0.95),
-            tap_close_callback = function() finish("cancel") end,
-            buttons = {{
-                {text = "取消", callback = function() finish("cancel") end},
-                {text = "✓ 完成", callback = function() finish("finish") end},
-            }},
-        }
-        local function activate(link)
-            local action = actions[link.uri]
-            if page.closed or editor or not action then return end
-            if action.kind == "click" then
-                actions, pending = {}, true
-                MessageBox:notice("已点击，正在处理")
-                emit({kind = "click", revision = revision, uri = action.uri})
-                return
-            end
-            if action.kind ~= "input" then return end
-            local opened_revision = revision
-            local input
-            input = InputDialog:new{
-                title = action.label or (action.password and "输入密码" or "输入内容"),
-                input_hint = action.hint,
-                input = action.value or "",
-                text_type = action.password and "password" or nil,
-                allow_newline = action.multiline == true,
-                use_available_height = action.multiline == true,
-                buttons = {{
-                    {text = "取消", callback = function()
-                        if editor == input then close_editor() end
-                    end},
-                    {text = "确认", callback = function()
-                        if page.closed or editor ~= input or opened_revision ~= revision then return end
-                        local value = input:getInputText()
-                        if action.inputType == "color" and not value:match("^#%x%x%x%x%x%x$") then
-                            MessageBox:notice("请输入六位颜色代码，如 #aabbcc")
-                            return
-                        end
-                        close_editor()
-                        actions, pending = {}, true
-                        MessageBox:notice("输入已提交，正在处理")
-                        emit({kind = "input", revision = revision, uri = action.uri, value = value})
-                    end},
-                }},
-            }
-            editor = input
-            UIManager:show(input)
-            input:onShowKeyboard()
-        end
-        local available_height = screen_height - dialog.movable[1]:getSize().h
-            - Size.padding.default - Screen:scaleBySize(16)
-        content = ScrollHtmlWidget:new{
-            html_body = next_snapshot.html,
-            css = ACTION_CSS .. "\n" .. (next_snapshot.css or "") .. "\n"
-                .. string.format(DISPLAY_CSS, Screen:scaleBySize(20)),
-            is_xhtml = false,
-            width = dialog:getAddedWidgetAvailableWidth(),
-            height = math.max(1, math.min(math.floor(screen_height * 0.75), available_height)),
-            default_font_size = Screen:scaleBySize(20),
-            dialog = dialog,
-            parent = dialog,
-            not_focusable = true,
-            html_link_tapped_callback = activate,
-            html_resource_directory = next_snapshot.resource_directory,
-        }
-        content.htmlbox_widget.onTapText = function(box, _, gesture)
-            local pos = box:getPosFromAbsPos(gesture.pos)
-            local link = pos and box:getLinkByPosition(pos)
-            if link and actions[link.uri] then activate(link); return true end
-        end
-        dialog:addWidget(content)
-        UIManager:show(dialog)
-        if (next_snapshot.image_failures or 0) > 0 then
-            MessageBox:notice("部分图片加载失败，请重试")
-        end
-        if previous_ratio > 0 then
-            content:scrollToRatio(previous_ratio)
-        end
-        return true
-    end
-    page:update(snapshot)
-    return page
+    local dialog = M:new{snapshot = snapshot, emit = emit}
+    if Device:hasDPad() then dialog:focusLink(dialog:visibleActions(), 1) end
+    UIManager:show(dialog)
+    if (snapshot.image_failures or 0) > 0 then MessageBox:notice("部分图片加载失败，请重试") end
+    return dialog
 end
 
 return M

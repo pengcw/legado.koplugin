@@ -45,6 +45,36 @@ local function has_http_login_url(source)
         and type(parsed.host) == "string" and parsed.host ~= ""
 end
 
+local function mask_value(value)
+    local text = tostring(value or ""):match("^%s*(.-)%s*$")
+    if text == "" then return nil end
+    local chars = require("util").splitToChars(text)
+    if #chars <= 4 then return chars[1] .. "***" end
+    local n = #chars <= 8 and 2 or 3
+    return table.concat(chars, "", 1, n) .. (n == 2 and "***" or "****") .. table.concat(chars, "", #chars - n + 1)
+end
+
+function M.summarizeCredential(form_data, login_ui_fields, updated_at)
+    local summary
+    if type(form_data) == "table" and type(login_ui_fields) == "table" then
+        for _, field in ipairs(login_ui_fields) do
+            if type(field) == "table" and field.type ~= "password" and field.type ~= "button" then
+                local key = field.name or field.key
+                local val = key and form_data[key]
+                if type(val) == "string" and val:match("%S") then
+                    summary = mask_value(val)
+                    if summary then break end
+                end
+            end
+        end
+    end
+    local ts = tonumber(updated_at) or 0
+    if summary then
+        return ts > 0 and string.format("%s · %s", summary, os.date("%m-%d", ts)) or summary
+    end
+    return ts > 0 and os.date("已保存登录 · %m-%d %H:%M", ts) or "已保存登录"
+end
+
 function M.hasLogin(source)
     if type(source) ~= "table" then return false end
     return has_login_ui(source.loginUi)

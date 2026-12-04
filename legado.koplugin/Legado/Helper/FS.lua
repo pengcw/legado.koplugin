@@ -15,20 +15,13 @@ M.replaceAllInvalidChars = function(str)
     end
 end
 
-M.isFileOlderThan = function(filepath, seconds)
-    local attributes = lfs.attributes(filepath)
-    if not attributes then
-        return nil, "File not found or unable to access file."
-    end
-
-    local file_time = attributes.creation or attributes.modification
-    if not file_time then
-        return nil, "No valid file time found."
-    end
-
-    local time_difference = os.time() - file_time
-
-    return time_difference > seconds, time_difference
+function M.tryAcquireDirectoryLock(path, stale_seconds)
+    if lfs.mkdir(path) then return true end
+    local attr = lfs.symlinkattributes(path)
+    local mtime = attr and attr.mode == "directory" and tonumber(attr.modification)
+    if not mtime or not (os.time() - mtime > stale_seconds) then return false end
+    if not lfs.rmdir(path) then return false end
+    return not not lfs.mkdir(path)
 end
 
 M.moveFile = function(from, to)
@@ -69,8 +62,26 @@ M.joinPath = function(path1, path2)
     return path1 .. path2
 end
 
-M.writeAtomic = function(path, data, temp_dir, sync)
-    if type(path) ~= "string" or path == "" or type(data) ~= "string" then return false end
+function M.openTempFile(template)
+    local name = ffi.new("char[?]", #template + 1)
+    ffi.copy(name, template, #template)
+    local ok, fd = pcall(ffi.C.mkstemp, name)
+    if not ok or fd < 0 then return nil end
+    return ffi.string(name), fd
+end
+
+function M.createTempFile(template)
+    local temporary, fd = M.openTempFile(template)
+    if not temporary then return nil end
+    if ffi.C.close(fd) ~= 0 then
+        os.remove(temporary)
+        return nil
+    end
+    return temporary
+end
+
+local function publishAtomic(path, temp_dir, sync, write)
+    if type(path) ~= "string" or path == "" then return false end
     local custom_temp_dir = temp_dir ~= nil
     if temp_dir == nil then
         temp_dir = path:match("^(.*)/[^/]+$") or "."
@@ -80,15 +91,8 @@ M.writeAtomic = function(path, data, temp_dir, sync)
 
     local template = custom_temp_dir and M.joinPath(temp_dir, ".legado-write-XXXXXX")
         or path .. ".tmp-XXXXXX"
-    local name = ffi.new("char[?]", #template + 1)
-    ffi.copy(name, template, #template)
-    local ok, fd = pcall(ffi.C.mkstemp, name)
-    if not ok or fd < 0 then return false end
-    local temporary = ffi.string(name)
-    if ffi.C.close(fd) ~= 0 then
-        os.remove(temporary)
-        return false
-    end
+    local temporary = M.createTempFile(template)
+    if not temporary then return false end
 
     local file = io.open(temporary, "wb")
     if not file then
@@ -96,12 +100,34 @@ M.writeAtomic = function(path, data, temp_dir, sync)
         return false
     end
     local written, synced = pcall(function()
-        return file:write(data) ~= nil and (sync == false or ffiUtil.fsyncOpenedFile(file) == true)
+        return write(file) and (sync == false or ffiUtil.fsyncOpenedFile(file) == true)
     end)
     local closed = file:close() == true
     if written and synced and closed and os.rename(temporary, path) then return true end
     os.remove(temporary)
     return false
+end
+
+M.writeAtomic = function(path, data, temp_dir, sync)
+    if type(data) ~= "string" then return false end
+    return publishAtomic(path, temp_dir, sync, function(file)
+        return file:write(data) ~= nil
+    end)
+end
+
+M.copyAtomic = function(source, target)
+    if type(source) ~= "string" or source == "" then return false end
+    local input = io.open(source, "rb")
+    if not input then return false end
+    local copied = publishAtomic(target, nil, false, function(output)
+        while true do
+            local chunk, err = input:read(64 * 1024)
+            if not chunk then return err == nil end
+            if not output:write(chunk) then return false end
+        end
+    end)
+    input:close()
+    return copied
 end
 
 M.getSafeFilename = function(str, path, limit, limit_ext)

@@ -18,25 +18,56 @@ end
 
 function M:getPath(book_cache_id, book_name)
     if not book_cache_id then return nil end
-    local recorded = self:location(book_cache_id)
-    if recorded then return recorded end
+    local recorded, unavailable = self:location(book_cache_id)
+    if recorded or unavailable then return recorded end
     local output_dir = Env.getFullBookCacheOutputDir(Backend:getSettings())
     if not (H.is_str(output_dir) and output_dir ~= "") then return nil end
     return Env.getVirtualBookEpubPath(book_cache_id, book_name, output_dir)
 end
 
+local function save_location(record, key, value)
+    FS.checkAndCreateFolder(util.splitFilePathName(record.file))
+    record:saveSetting(key, value):flush()
+end
+
 function M:location(book_cache_id, epub_path)
     if not (H.is_str(book_cache_id) and book_cache_id ~= "") then return nil end
-    local record_path = self:getLocationRecord(book_cache_id)
-    local record = Backend:getLuaConfig(record_path)
+    local record = Backend:getLuaConfig(self:getLocationRecord(book_cache_id))
     local old = record:readSetting("path")
-    if H.is_str(old) and old ~= "" and util.fileExists(old) then return old end
-    local path = H.is_str(epub_path) and epub_path ~= "" and util.fileExists(epub_path) and epub_path or nil
-    if old ~= path then
-        if path then FS.checkAndCreateFolder(util.splitFilePathName(record_path)) end
-        record:saveSetting("path", path):flush()
+    if H.is_str(old) and old ~= "" then
+        if require("libs/libkoreader-lfs").attributes(old, "mode") == "file" and util.fileExists(old) then return old end
+        return nil, old
     end
+    if epub_path and util.fileExists(epub_path) then
+        save_location(record, "path", epub_path)
+        return epub_path
+    end
+end
+
+function M:relocateEpub(id, path)
+    local metadata = require("Legado.Skeleton.Epub").readSkeletonMetadata(path)
+    if not metadata or metadata.book_cache_id ~= id then return nil, "骨架 EPUB 身份不匹配" end
+    save_location(Backend:getLuaConfig(self:getLocationRecord(id)), "path", path)
     return path
+end
+
+function M:htmlPaths(id, path, previous)
+    local record = Backend:getLuaConfig(self:getLocationRecord(id))
+    local paths = record:readSetting("html_paths") or {}
+    if path then
+        local changed = false
+        if previous and previous ~= path then
+            for i, item in ipairs(paths) do
+                if item == previous then table.remove(paths, i); changed = true; break end
+            end
+        end
+        if not util.arrayContains(paths, path) then
+            paths[#paths + 1] = path
+            changed = true
+        end
+        if changed then save_location(record, "html_paths", paths) end
+    end
+    return paths
 end
 
 function M:getLocationRecord(book_cache_id)
@@ -79,12 +110,13 @@ function M:hasCachedChapter(book_cache_id)
     return false
 end
 
-function M:ensureEpub(bookinfo, _, custom_output_path)
+function M:ensureEpub(bookinfo, _, custom_output_path, rebuild)
     if not (H.is_tbl(bookinfo) and bookinfo.cache_id) then
         return nil, "invalid bookinfo"
     end
     local book_cache_id = bookinfo.cache_id
-    local recorded = self:location(book_cache_id)
+    local recorded, unavailable = self:location(book_cache_id)
+    if unavailable then return nil, "已登记的骨架 EPUB 不可用：" .. unavailable end
     if recorded then custom_output_path = recorded end
     local output_dir, dir_err
     if custom_output_path then
@@ -104,7 +136,11 @@ function M:ensureEpub(bookinfo, _, custom_output_path)
 
     local SkeletonEpub = require("Legado.Skeleton.Epub")
     local SKELETON_SCHEMA_VERSION = SkeletonEpub.SKELETON_SCHEMA_VERSION or 3
-    if FS.getFileSize(epub_path) > 1024 then
+    if util.fileExists(epub_path) then
+        local metadata = SkeletonEpub.readSkeletonMetadata(epub_path)
+        if not metadata or metadata.book_cache_id ~= book_cache_id then return nil, "目标文件不是本书骨架 EPUB" end
+    end
+    if not rebuild and FS.getFileSize(epub_path) > 1024 then
         local ds = DocSettings:open(epub_path)
         local ver = ds and ds:readSetting("virtual_book_schema_version")
         local stored_book_cache_id = ds and ds:readSetting("book_cache_id")
@@ -250,22 +286,17 @@ function M:syncChapters(book_cache_id, chapters_map, book_name)
     if not ok and H.is_tbl(bookinfo)
             and tostring(err):find("^skeleton_structure_mismatch:") then
         logger.warn("virtual book structure mismatch, rebuilding:", tostring(err))
-        pcall(util.removeFile, epub_path)
-        if util.fileExists(epub_path) then
-            err = "rebuild skeleton failed: cannot remove damaged epub"
+        local rebuilt_path, rebuild_err = self:ensureEpub(bookinfo, nil, epub_path, true)
+        if rebuilt_path and util.fileExists(rebuilt_path) then
+            ok, err, changed = SkeletonEpub.updateChapters(rebuilt_path, chapters_map, {
+                toc = title_toc,
+                get_toc = function()
+                    return Backend:getReadableChapters(book_cache_id)
+                end,
+            }, book_cache_id)
+            if ok then changed = true end
         else
-            local rebuilt_path, rebuild_err = self:ensureEpub(bookinfo, nil, epub_path)
-            if rebuilt_path and util.fileExists(rebuilt_path) then
-                ok, err, changed = SkeletonEpub.updateChapters(rebuilt_path, chapters_map, {
-                    toc = title_toc,
-                    get_toc = function()
-                        return Backend:getReadableChapters(book_cache_id)
-                    end,
-                }, book_cache_id)
-                if ok then changed = true end
-            else
-                err = "rebuild skeleton failed: " .. tostring(rebuild_err or err)
-            end
+            err = "rebuild skeleton failed: " .. tostring(rebuild_err or err)
         end
     end
 

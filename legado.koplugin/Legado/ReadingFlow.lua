@@ -11,6 +11,7 @@ local H = require("Legado/Helper")
 local PlgState = require("Legado/PlgState")
 local MessageBox = require("Legado/MessageBox")
 local TaskProg = require("Legado.task.Progress")
+local TaskQueue = require("Legado.task.v2")
 local ReaderUI = require("apps/reader/readerui")
 
 local ReadingFlow = {}
@@ -76,9 +77,7 @@ function ReadingFlow:resolveRoute(bookinfo, chapter, options)
         source = route == "unknown" and "default" or "declared"
     end
     if route == "comic" then
-        local extras = Backend:getBookExtras(book_cache_id)
-        local stream_enabled = not (H.is_tbl(extras.data) and extras.data.stream_image_view == false)
-        return stream_enabled and "stream" or "legacy", source
+        return Backend:bookStreamImageView(book_cache_id) and "stream" or "legacy", source
     end
     if route == "reader" and can_use_skeleton() then return "skeleton", source end
     return "legacy", source
@@ -152,10 +151,114 @@ function ReadingFlow:_openLegacyBook(bookinfo, chapter, options, on_ready)
         return on_error("本章尚未缓存，请连接网络后重试")
     end
 
-    Backend:closeDbManager()
-    return TaskProg.loading("正在下载正文 ", function()
-        return Backend:downloadChapter(chapter)
-    end, function(state, response)
+    local preload_task = PlgState._preload_task
+    if preload_task and not (type(preload_task.is_done) == "function" and preload_task:is_done())
+            and preload_task._book_cache_id == chapter.book_cache_id
+            and H.is_tbl(preload_task._pending_chapter_indexes)
+            and preload_task._pending_chapter_indexes[chapter.chapters_index] then
+        local target_idx = chapter.chapters_index
+        if preload_task._prioritize_chapter then preload_task._prioritize_chapter(target_idx) end
+        local function format_wait_msg(prog)
+            if prog and prog.total and prog.total > 0 then
+                return string.format("正在等待后台预读 (%d/%d)", prog.done or 0, prog.total)
+            end
+            return "正在等待后台预读"
+        end
+        local detached = false
+        local initial_prog = preload_task._chapter_progress and preload_task._chapter_progress[target_idx]
+        local spinner = TaskProg.showSpinner(format_wait_msg(initial_prog), {
+            dismissable = true,
+            dismiss_callback = function() detached = true end,
+        })
+        local function finish_wait(fn)
+            if detached then return end
+            detached = true
+            if spinner then spinner:close(); spinner = nil end
+            if SkeletonBook._open_generation == generation and fn then fn() end
+        end
+        preload_task:on("chapter_progress", function(info)
+            if detached or not info or info.chapters_index ~= target_idx then return end
+            if spinner and spinner.setMessage then spinner:setMessage(format_wait_msg(info)) end
+        end)
+        preload_task:on("chapter_done", function(res)
+            if detached or not (H.is_tbl(res) and H.is_tbl(res.chapter) and res.chapter.chapters_index == target_idx) then return end
+            finish_wait(function()
+                res.chapter.cacheFilePath = res.cacheFilePath or res.chapter.cacheFilePath
+                show(res.chapter)
+            end)
+        end)
+        preload_task:on("chapter_failed", function(info)
+            if detached or not (H.is_tbl(info) and H.is_tbl(info.chapter) and info.chapter.chapters_index == target_idx) then return end
+            finish_wait(function() on_error(info.err or "后台预读失败，请重试") end)
+        end)
+        preload_task:on("done", function()
+            if detached then return end
+            local ready = Backend:getCacheChapterFilePath(chapter)
+            if ready and ready.cacheFilePath and util.fileExists(ready.cacheFilePath) then
+                finish_wait(function() show(ready) end)
+            else
+                finish_wait(function() on_error("后台预读已中止，请重试") end)
+            end
+        end)
+        local just_cached = Backend:getCacheChapterFilePath(chapter)
+        if just_cached and just_cached.cacheFilePath and util.fileExists(just_cached.cacheFilePath) then
+            finish_wait(function() show(just_cached) end)
+        end
+        return
+    end
+
+    local bulk_key = string.format("bulk_chapter:%s:%s", tostring(chapter.book_cache_id), tostring(chapter.chapters_index))
+    local bulk_task = TaskQueue.find(bulk_key)
+    if bulk_task then
+        local bulk_ch = TaskQueue.getChannel(bulk_task.channel)
+        if bulk_ch and bulk_ch.paused then
+            return on_error("缓存已暂停，可在后台任务中恢复")
+        end
+        TaskQueue.prioritize(bulk_task)
+        local detached = false
+        local spinner = TaskProg.showSpinner("正在等待后台缓存", {
+            dismissable = true,
+            dismiss_callback = function() detached = true end,
+        })
+        local function finish_wait(fn)
+            if detached then return end
+            detached = true
+            if spinner then spinner:close(); spinner = nil end
+            if SkeletonBook._open_generation == generation and fn then fn() end
+        end
+        bulk_task:on("done", function(ok, res)
+            if detached then return end
+            local ready = Backend:getCacheChapterFilePath(chapter)
+            if ready and ready.cacheFilePath and util.fileExists(ready.cacheFilePath) then
+                return finish_wait(function() show(ready) end)
+            end
+            if ok and H.is_tbl(res) and res.kind == "cbz" then
+                if bulk_task._cbz_state ~= "running" then
+                    return finish_wait(function() on_error(tostring(bulk_task._cbz_result or "后台缓存失败，请重试")) end)
+                end
+                if spinner and spinner.setMessage then spinner:setMessage("正在等待漫画打包") end
+                bulk_task._cbz_waiters = bulk_task._cbz_waiters or {}
+                table.insert(bulk_task._cbz_waiters, function(cbz_ok, cbz_res)
+                    if detached then return end
+                    local cbz_ready = Backend:getCacheChapterFilePath(chapter)
+                    if cbz_ok and cbz_ready and cbz_ready.cacheFilePath and util.fileExists(cbz_ready.cacheFilePath) then
+                        finish_wait(function() show(cbz_ready) end)
+                    else
+                        finish_wait(function() on_error(tostring(cbz_res or "后台缓存失败，请重试")) end)
+                    end
+                end)
+                return
+            end
+            finish_wait(function() on_error("后台缓存失败，请重试") end)
+        end)
+        local just_cached = Backend:getCacheChapterFilePath(chapter)
+        if just_cached and just_cached.cacheFilePath and util.fileExists(just_cached.cacheFilePath) then
+            finish_wait(function() show(just_cached) end)
+        end
+        return
+    end
+
+    return Backend.async:downloadChapter(chapter):loading("正在下载正文 ", function(state, response)
         if state == true then
             Backend:HandleResponse(response, function(data)
                 if H.is_tbl(data) and data.cacheFilePath then Backend:onChapterCached(data, nil, bookinfo) end
@@ -164,7 +267,7 @@ function ReadingFlow:_openLegacyBook(bookinfo, chapter, options, on_ready)
                     local pending = data
                     local cbz_writer = require("Legado.task.QueueCbz"):new()
                     local total_imgs = #pending.img_sources
-                    local progress_bar = (total_imgs > 2) and TaskProg.showBar("正在下载章节图片...", { title = "漫画章节下载", max = total_imgs }) or TaskProg.showSpinner("正在下载章节图片")
+                    local progress_bar = (total_imgs > 2) and TaskProg.showBar("正在下载章节图片", { title = "漫画章节下载", max = total_imgs }) or TaskProg.showSpinner("正在下载章节图片")
                     cbz_writer:from_urls_async({
                         output = pending.filePath,
                         images = pending.img_sources,
@@ -173,7 +276,9 @@ function ReadingFlow:_openLegacyBook(bookinfo, chapter, options, on_ready)
                             comic_info = { name = pending.chapter.title or "" }
                         },
                         on_progress = function(completed)
-                            if progress_bar and progress_bar.reportProgress then progress_bar:reportProgress(completed) end
+                            if progress_bar and progress_bar.reportProgress then
+                                progress_bar:reportProgress(math.min(completed, total_imgs))
+                            end
                         end,
                         on_finish = function(_, result)
                             if progress_bar then progress_bar:close() end
@@ -255,11 +360,7 @@ function ReadingFlow:refreshCurrentChapter(options)
         reading_chapter.author = bookinfo.author or reading_chapter.author
     end
 
-    Backend:closeDbManager()
-    return TaskProg.loading("正在重新下载本章 ", function()
-        pcall(function() Backend:refreshBookContent(reading_chapter) end)
-        return Backend:downloadChapter(reading_chapter)
-    end, function(state, response)
+    return Backend.async:refreshAndDownloadChapter(reading_chapter):loading("正在重新下载本章 ", function(state, response)
         if state == true then
             Backend:HandleResponse(response, function(data)
                 if not (H.is_tbl(data) and H.is_str(data.cacheFilePath)) then
@@ -304,7 +405,7 @@ function ReadingFlow:refreshCurrentChapter(options)
         else
             on_error(response or "下载正文失败")
         end
-    end)
+    end, { reentrancy = "replace" })
 end
 
 return ReadingFlow

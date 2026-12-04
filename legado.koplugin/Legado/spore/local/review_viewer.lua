@@ -38,7 +38,7 @@ function M.fetch(reference, extension_source, extension_url)
     local html = file:read(16 * 1024 * 1024 + 1)
     file:close()
     if not html or #html > 16 * 1024 * 1024 then return nil, "章节缓存过大" end
-    local action = ReviewLink.read_action(html, reference.id, reference)
+    local action, neighbors = ReviewLink.read_action(html, reference.id, reference, true)
     if not action then return nil, "请刷新章节后重试" end
     local raw = Backend.dbManager:getBookSourceByUrl(book.book_self_id or Backend:getCurrentBookShelfId(), book.origin)
     local browser, render_session
@@ -67,43 +67,51 @@ function M.fetch(reference, extension_source, extension_url)
     if extension_source == nil and target ~= "" then
         extension_source, extension_url = require("Legado.spore.local.review_ext").select(book.origin, target)
     end
-    if extension_source == false or target == "" then extension_source = nil end
-    local using_extension = type(extension_source) == "table"
     local params = {url = target, title = browser.title or "评论", html = browser.html or ""}
-    if using_extension then
-        params.url = extension_url or target
-        params.output = "html"
-    end
-    local request_session = render_session
-    if using_extension then request_session = nil end
-    local response = Reader.execute(using_extension and extension_source
-        or {bookSourceUrl = book.origin, bookSourceName = "评论"}, {
-        api = 2, op = using_extension and "content" or "preview",
-        session = request_session,
-        params = params,
-        options = {timeoutMs = 35000, scriptTimeoutMs = 0, renderTimeoutMs = 0},
-    })
-    local preview
-    if type(response) == "table" and response.ok == true and type(response.data) == "table" then
-        if using_extension and type(response.data.content) == "string" then
-            preview = {
-                html = response.data.content,
-                url = type(response.meta) == "table" and response.meta.finalUrl or target,
-                title = browser.title or "评论",
-            }
-        elseif not using_extension then
-            preview = response.data.preview
+    local function request(source, op, session, request_params)
+        local response = Reader.execute(source, {
+            api = 2, op = op, session = session, params = request_params,
+            options = {timeoutMs = 35000, scriptTimeoutMs = 0, renderTimeoutMs = 0},
+        })
+        if type(response) == "table" and response.ok == true and type(response.data) == "table" then
+            return response.data, response.meta
         end
     end
-    if type(preview) ~= "table" or type(preview.html) ~= "string" or preview.html == "" then
-        return nil, "书评加载失败，请稍后重试"
+
+    local load_error = "书评加载失败，请稍后重试"
+    local preview
+    if target ~= "" and type(extension_source) == "table" then
+        local data, meta = request(extension_source, "content", nil, {
+            url = extension_url or target, title = params.title, html = params.html, output = "html",
+        })
+        local html = data and data.content
+        if type(html) ~= "string" or not html:find("%S") then return nil, load_error end
+        if type(meta) == "table" and meta.fallback == true then
+            return nil, "未能提取书评内容，请检查书评规则"
+        end
+        local status = html:match('^%s*<section class="legado%-comments" data%-legado%-review%-status="([%w_]+)">')
+        if status == "failed" then return nil, load_error end
+        if status ~= "unsupported" then
+            preview = {
+                html = html,
+                url = type(meta) == "table" and meta.finalUrl or target,
+                dialog_title = params.title,
+            }
+        end
     end
-    preview.dialog_title = browser.title or "评论"
+    if not preview then
+        local data = request({bookSourceUrl = book.origin, bookSourceName = "评论"}, "preview", render_session, params)
+        preview = data and data.preview
+        if type(preview) ~= "table" or type(preview.html) ~= "string" or not preview.html:find("%S") then
+            return nil, load_error
+        end
+        preview.dialog_title = "评论网页预览：" .. params.title
+    end
     preview.css = COMMENTS_CSS
     local ok, prepared = pcall(function()
-        local cache = require("Legado.spore.local.resources.cache").new{
+        local cache = require("Legado.resource_cache.store").new{
             root = require("Legado.Helper.Env").getTempDirectory(),
-            download = require("Legado.spore.local.resources.downloader").new(),
+            download = require("Legado.resource_cache.downloader").new(),
             limits = {
                 max_requests = RESOURCE_REQUESTS,
                 max_bytes = RESOURCE_BYTES,
@@ -112,26 +120,53 @@ function M.fetch(reference, extension_source, extension_url)
         }
         return require("Legado.spore.local.resources.localizer").new(cache):prepare(preview, {skip_images = true})
     end)
-    return ok and prepared or preview
+    return ok and prepared or preview, nil, neighbors
 end
 
-function M.show(reference, extension_source, extension_url)
+local function show(reference, extension_source, extension_url, current)
+    if current and (current.closed or current.review_loading) then return end
     if not require("ui/network/manager"):isConnected() then
         MessageBox:notice("网络未连接")
         return
     end
-    TaskProg.loading("正在加载评论", function()
-        local preview, err = M.fetch(reference, extension_source, extension_url)
-        return { preview = preview, error = err }
-    end, function(ok, result)
+    local Backend = require("Legado/Backend")
+    local runnable = (Backend and Backend.async)
+        and Backend.async:fetchChapterReview(reference, extension_source, extension_url)
+        or function()
+            local preview, err, neighbors = M.fetch(reference, extension_source, extension_url)
+            return { preview = preview, error = err, neighbors = neighbors }
+        end
+    if current then current.review_loading = true end
+    TaskProg.loading("正在加载评论", runnable, function(ok, result)
+        if current then
+            current.review_loading = nil
+            if current.closed then return end
+        end
         if not ok and result == "cancelled" then return end
         if ok and type(result) == "table" and type(result.preview) == "table" then
-            Preview.show(result.preview)
+            local neighbors = type(result.neighbors) == "table" and result.neighbors or {}
+            local function navigate(id)
+                if not id then return end
+                return function(dialog)
+                    show({book_cache_id = reference.book_cache_id,
+                        chapters_index = reference.chapters_index, id = id}, nil, nil, dialog)
+                end
+            end
+            if current then current:onClose() end
+            Preview.show(result.preview, {previous = navigate(neighbors.previous), next = navigate(neighbors.next)})
         else
             local message = ok and type(result) == "table" and result.error
-            MessageBox:error(type(message) == "string" and message or "书评加载失败，请稍后重试")
+            message = type(message) == "string" and message or "书评加载失败，请稍后重试"
+            if current then
+                MessageBox:error(message)
+            else
+                MessageBox:confirm(message, function(retry)
+                    if retry then show(reference, extension_source, extension_url) end
+                end, {ok_text = "重试", cancel_text = "关闭"})
+            end
         end
     end, { silent_cancel = true })
 end
 
+M.show = show
 return M

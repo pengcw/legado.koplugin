@@ -6,6 +6,7 @@ local Backend = require("Legado/Backend")
 local TaskProg = require("Legado.task.Progress")
 local Device = require("device")
 local BookSourceLogin = require("Legado.Helper.BookSourceLogin")
+local Probe = require("Legado.Helper.Probe")
 
 local M = {}
 local generation = 0
@@ -81,6 +82,8 @@ local function confirm_open_url(source, request)
     )
 end
 
+M.confirmOpenUrl = confirm_open_url
+
 local function handle_response(response, on_success)
     Backend:HandleResponse(response, on_success, function(err)
         local message = tostring(err or "未知错误"):gsub("^本地服务:%s*", "")
@@ -136,6 +139,7 @@ local function show_form(source, form, request_id)
                     action = action,
                 })
             end, function(state, response)
+                if state == true then Backend:shutdownLocalWorker("source_changed") end
                 if generation ~= request_id then return end
                 if state == true then
                     handle_response(response, function(result)
@@ -226,6 +230,8 @@ local function show_form(source, form, request_id)
         return values
     end
 
+    local cred_info = type(form._cred_info) == "table" and form._cred_info or nil
+    local ref_count = cred_info and (tonumber(cred_info.refCount) or 1) or 0
     local primary_action = action_rows[1]
     local row1 = {
         {
@@ -234,8 +240,13 @@ local function show_form(source, form, request_id)
         }
     }
     if primary_action then
+        local label = primary_action.title or primary_action.label or primary_action.name or "保存"
+        if ref_count > 1 and #fields > 0 and not clean_http_url(primary_action.action) then
+            label = label == "保存" and string.format("保存到 %d 个书架", ref_count)
+                or string.format("%s（%d 个书架共用）", label, ref_count)
+        end
         table.insert(row1, {
-            text = primary_action.title or primary_action.label or primary_action.name or "保存",
+            text = label,
             callback = function()
                 local values = get_current_values()
                 close_for_action(dialog)
@@ -253,32 +264,32 @@ local function show_form(source, form, request_id)
                 callback = function()
                     local values = get_current_values()
                     close_for_action(dialog)
-                    local Menu = require("ui/widget/menu")
-                    local item_table = {}
+                    local utf8c = require("Legado/Helper/utf8proc")
+                    local action_dialog
+                    local rows, row, columns = {}, nil, nil
                     for _, act in ipairs(action_rows) do
-                        table.insert(item_table, {
-                            text = act.title or act.label or act.name or "操作",
-                            action = act.action,
-                        })
+                        local label = act.title or act.label or act.name or "操作"
+                        local length = utf8c.len(label)
+                        local count = length > 14 and 1 or (length > 7 and 2 or 4)
+                        if not row or columns ~= count or #row == count then
+                            row, columns = {}, count
+                            rows[#rows + 1] = row
+                        end
+                        row[#row + 1] = {
+                            text = label,
+                            avoid_text_truncation = true,
+                            callback = function()
+                                close_for_action(action_dialog)
+                                execute_action(act.action, values, label)
+                            end,
+                        }
                     end
-                    local menu_dialog
-                    local menu = Menu:new{
+                    action_dialog = require("Legado/Helper/BottomSheetDialog"):new{
                         title = "选择操作：" .. tostring(source.bookSourceName or source.bookSourceUrl),
-                        item_table = item_table,
-                        items_per_page = 15,
-                        onMenuSelect = function(_, item)
-                            close_for_action(menu_dialog)
-                            execute_action(item.action, values, item.text)
-                        end,
-                        close_callback = function()
-                            if menu_dialog then
-                                UIManager:close(menu_dialog)
-                                menu_dialog = nil
-                            end
-                        end,
+                        buttons = rows,
                     }
-                    track_widget(menu, request_id)
-                    menu_dialog = UIManager:show(menu) or menu
+                    track_widget(action_dialog, request_id)
+                    UIManager:show(action_dialog)
                 end,
             }
         })
@@ -296,8 +307,67 @@ local function show_form(source, form, request_id)
         })
     end
 
+    if cred_info then
+        table.insert(dialog_buttons, {
+            {
+                text = "忘记登录信息",
+                callback = function()
+                    close_for_action(dialog)
+                    local db = Backend.dbManager
+                    local shelf_id = Backend:getCurrentBookShelfId()
+                    if not (db and type(db.removeBookSourceCredential) == "function") then
+                        return MessageBox:notice("当前不支持清除登录")
+                    end
+                    local function do_remove(delete_shared, ok_msg)
+                        local ok, err = db:removeBookSourceCredential(shelf_id, source.bookSourceUrl, delete_shared)
+                        if not ok then
+                            return MessageBox:error("清除失败：", tostring(err or "未知错误"))
+                        end
+                        Backend:shutdownLocalWorker("source_changed")
+                        MessageBox:notice(ok_msg)
+                    end
+                    if ref_count <= 1 then
+                        MessageBox:confirm("忘记该书源已保存的登录信息？不会清除当前会话。", function(confirmed)
+                            if confirmed then do_remove(false, "已忘记登录信息") end
+                        end)
+                    else
+                        local rm_dialog
+                        rm_dialog = ButtonDialog:new{
+                            title = string.format("当前登录信息被 %d 个书架共用。忘记登录信息不会清除当前会话。", ref_count),
+                            buttons = {
+                                {{
+                                    text = "仅当前书架忘记",
+                                    callback = function()
+                                        UIManager:close(rm_dialog)
+                                        do_remove(false, "已清除当前书架登录信息")
+                                    end,
+                                }},
+                                {{
+                                    text = string.format("所有 %d 个书架都忘记", ref_count),
+                                    callback = function()
+                                        UIManager:close(rm_dialog)
+                                        do_remove(true, "已清除全部共享登录信息")
+                                    end,
+                                }},
+                                {{
+                                    text = "取消",
+                                    callback = function() UIManager:close(rm_dialog) end,
+                                }},
+                            },
+                        }
+                        track_widget(rm_dialog, request_id)
+                        UIManager:show(rm_dialog)
+                    end
+                end,
+            }
+        })
+    end
+
     local title_prefix = #fields > 0 and "设置书源：" or "书源操作："
     local dialog_title = title_prefix .. tostring(source.bookSourceName or source.bookSourceUrl)
+    if ref_count > 1 then
+        dialog_title = dialog_title .. string.format("\n%d 个书架共用，保存将同步生效", ref_count)
+    end
 
     if #fields > 0 then
         local InputDialogClass = #fields > 2
@@ -330,14 +400,83 @@ function M:show(source)
 
     generation = generation + 1
     local request_id = generation
+    local t_open = Probe.start("SourceLogin", "打开书源登录", source.bookSourceName or source.bookSourceUrl, source.bookSourceUrl)
     Backend:closeDbManager()
     TaskProg.loading("读取书源登录配置", function()
         return Backend:getBookSourceLoginUi(source.bookSourceUrl)
     end, function(state, response)
+        Probe.eventf("SourceLogin", "登录配置回调", source.bookSourceUrl,
+            "state=%s gen_match=%s resp=%s",
+            tostring(state), tostring(generation == request_id),
+            type(response) == "table" and tostring(response.type or response.message) or tostring(response))
         if state == true and generation == request_id then
-            handle_response(response, function(form)
-                show_form(source, type(form) == "table" and form or {}, request_id)
+            Backend:HandleResponse(response, function(form)
+                form = type(form) == "table" and form or {}
+                local db = Backend.dbManager
+                local shelf_id = Backend:getCurrentBookShelfId()
+                local cred_info = (db and type(db.getBookSourceCredentialInfo) == "function")
+                    and db:getBookSourceCredentialInfo(shelf_id, source.bookSourceUrl) or nil
+                if cred_info then
+                    form._cred_info = cred_info
+                    Probe.done("SourceLogin", "打开书源登录", source.bookSourceUrl, t_open, "200 OK",
+                        string.format("bound=true refCount=%d fields=%d", cred_info.refCount or 1, #(form.fields or {})))
+                    return show_form(source, form, request_id)
+                end
+                local candidates = (db and type(db.listBookSourceCredentials) == "function")
+                    and db:listBookSourceCredentials(source.bookSourceUrl) or {}
+                if #candidates > 0 then
+                    Probe.done("SourceLogin", "打开书源登录", source.bookSourceUrl, t_open, "200 OK",
+                        string.format("bound=false candidates=%d", #candidates))
+                    local pick_dialog
+                    local buttons = {}
+                    for _, cand in ipairs(candidates) do
+                        local label = BookSourceLogin.summarizeCredential(cand.formData, form.fields, cand.updatedAt)
+                        buttons[#buttons + 1] = {{
+                            text = label,
+                            callback = function()
+                                close_for_action(pick_dialog)
+                                local ok, err = db:bindBookSourceCredential(shelf_id, source.bookSourceUrl, cand.credentialId)
+                                if not ok then
+                                    return MessageBox:error("使用登录信息失败：", tostring(err or "未知错误"))
+                                end
+                                Backend:shutdownLocalWorker("source_changed")
+                                MessageBox:notice("已使用已有登录信息")
+                            end,
+                        }}
+                    end
+                    buttons[#buttons + 1] = {{
+                        text = "重新填写",
+                        callback = function()
+                            close_for_action(pick_dialog)
+                            show_form(source, form, request_id)
+                        end,
+                    }}
+                    buttons[#buttons + 1] = {{
+                        text = "取消",
+                        callback = function() UIManager:close(pick_dialog) end,
+                    }}
+                    pick_dialog = ButtonDialog:new{
+                        title = "使用已有登录信息？",
+                        buttons = buttons,
+                    }
+                    track_widget(pick_dialog, request_id)
+                    UIManager:show(pick_dialog)
+                    return
+                end
+                Probe.done("SourceLogin", "打开书源登录", source.bookSourceUrl, t_open, "200 OK",
+                    string.format("bound=false candidates=0 fields=%d", #(form.fields or {})))
+                show_form(source, form, request_id)
+            end, function(err)
+                local message = tostring(err or "未知错误"):gsub("^本地服务:%s*", "")
+                Probe.fail("SourceLogin", "打开书源登录", source.bookSourceUrl, t_open, message)
+                MessageBox:error("书源操作失败：", message)
             end)
+        else
+            Probe.fail("SourceLogin", "打开书源登录", source.bookSourceUrl, t_open,
+                string.format("state=%s gen_match=%s err=%s", tostring(state), tostring(generation == request_id), tostring(response)))
+            if generation == request_id and state == false and type(response) == "string" then
+                MessageBox:error("读取登录配置失败：", response)
+            end
         end
     end, nil, true)
 end

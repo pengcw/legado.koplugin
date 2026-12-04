@@ -8,11 +8,11 @@ local function strip_lua_locations(message)
     local previous
     repeat
         previous = clean
-        clean = clean:gsub("^%s*[%w_%.%-%/\\@]+%.lua:%d+:%s*", "")
+        clean = clean:gsub("^%s*[%w_%.%-%/\\@][%w_%.%-%/\\@\128-\255]*%.lua:%d+:%s*", "")
         clean = clean:gsub("^%s*%[string .-%]:%d+:%s*", "")
-        clean = clean:gsub("([%s%(])[%w_%.%-%/\\@]+%.lua:%d+:%s*", "%1")
+        clean = clean:gsub("([%s%(])[%w_%.%-%/\\@][%w_%.%-%/\\@\128-\255]*%.lua:%d+:%s*", "%1")
         clean = clean:gsub("([%s%(])%[string .-%]:%d+:%s*", "%1")
-        clean = clean:gsub("(：)%s*[%w_%.%-%/\\@]+%.lua:%d+:%s*", "%1")
+        clean = clean:gsub("(：)%s*[%w_%.%-%/\\@][%w_%.%-%/\\@\128-\255]*%.lua:%d+:%s*", "%1")
         clean = clean:gsub("(：)%s*%[string .-%]:%d+:%s*", "%1")
     until clean == previous
 

@@ -119,10 +119,10 @@ local metat = { __index = {} }
 
 function _M.open(reqt)
     -- create socket with user connect function
-    local c = socket.try(reqt:create())   -- method call, passing reqt table as self!
+    local c = copas.try(reqt:create())   -- method call, passing reqt table as self!
     local h = base.setmetatable({ c = c }, metat)
     -- create finalized try
-    h.try = socket.newtry(function() h:close() end)
+    h.try = copas.newtry(function() h:close() end)
     -- set timeout before connecting
     local to = reqt.timeout or _M.TIMEOUT
     if type(to) == "table" then
@@ -133,7 +133,12 @@ function _M.open(reqt)
     else
       h.try(c:settimeout(to))
     end
-    h.try(c:connect(reqt.host, reqt.port or _M.PORT))
+    local called, connected, err = pcall(c.connect, c, reqt.host, reqt.port or _M.PORT)
+    if not called then
+        pcall(h.close, h)
+        error(connected, 0)
+    end
+    h.try(connected, err)
     -- here everything worked
     return h
 end
@@ -208,7 +213,7 @@ local function adjusturi(reqt)
     -- if there is a proxy, we need the full url. otherwise, just a part.
     if not reqt.proxy and not _M.PROXY then
         u = {
-           path = socket.try(reqt.path, "invalid path 'nil'"),
+           path = copas.try(reqt.path, "invalid path 'nil'"),
            params = reqt.params,
            query = reqt.query,
         }
@@ -260,13 +265,13 @@ local function adjustrequest(reqt)
     local nreqt = reqt.url and url.parse(reqt.url, default) or {}
     -- explicit components override url
     for i,v in base.pairs(reqt) do nreqt[i] = v end
-    socket.try(base.type(nreqt.scheme) == "string",
+    copas.try(base.type(nreqt.scheme) == "string",
         "invalid scheme '" .. base.tostring(nreqt.scheme) .. "'")
     nreqt.scheme = string.lower(nreqt.scheme)
-    socket.try(nreqt.scheme == "http" or nreqt.scheme == "https",
+    copas.try(nreqt.scheme == "http" or nreqt.scheme == "https",
         "unsupported scheme '" .. nreqt.scheme .. "'")
     if nreqt.port == "" then nreqt.port = 80 end
-    socket.try(nreqt.host and nreqt.host ~= "",
+    copas.try(nreqt.host and nreqt.host ~= "",
         "invalid host '" .. base.tostring(nreqt.host) .. "'")
     -- compute uri if user hasn't overriden
     nreqt.uri = reqt.uri or adjusturi(nreqt)
@@ -436,7 +441,7 @@ function _M.getcreatefunc(params)
       else
         -- regular http, needs just a socket...
         if washttps and params.redirect ~= "all" then
-          socket.try(nil, "Unallowed insecure redirect https to http")
+          copas.try(nil, "Unallowed insecure redirect https to http")
         end
         return copas.wrap(socket.tcp())
       end
@@ -462,7 +467,7 @@ _M.parseRequest = function(u, b)
     return reqt
 end
 
-_M.request = socket.protect(function(reqt, body)
+_M.request = copas.protect(function(reqt, body)
     if base.type(reqt) == "string" then
         reqt = _M.parseRequest(reqt, body)
         local ok, code, headers, status = _M.request(reqt)

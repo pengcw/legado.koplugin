@@ -630,10 +630,7 @@ function M:loginBookSource(options, callback)
             if cleared ~= true then error(session or "书源清理失败", 0) end
             entry.source.session = session
             entry.service.session_dirty = false
-            if kind == "cookie" then
-                entry.service.login_data, entry.source.login_data = nil, nil
-            end
-            return {message = kind == "cookie" and "已清除cookie及登录凭证" or "已清除cache"}
+            return {message = kind == "cookie" and "已清除 Cookie，登录信息已保留" or "已清除cache"}
         end
 
         if options.action == "save_config" then
@@ -684,6 +681,7 @@ function M:getBookSourcesExploreUrl(bookSourceUrl, callback, options)
         local result, err = entry.service:explore_action(options.action)
         if not result then return nil, err end
         ret.refreshExplore, ret.message = result.refreshExplore, result.message
+        ret.openUrls, ret.searchBook = result.openUrls, result.searchBook
     end
     if options == nil or ret.refreshExplore == true then
         local kinds, err = entry.service:explore_kinds()
@@ -712,7 +710,10 @@ function M:exploreBook(options, callback)
         for _, b in ipairs(books) do
             list[#list + 1] = self:_normalize_book(b, source)
         end
-        return list
+        local omitted = { count = 0 }
+        local safe_list = to_ipc_value(list, nil, omitted)
+        if omitted.count > 0 then logger.dbg('[LocalExplore] dropped non-JSON fields:', omitted.count) end
+        return safe_list
     end, callback, nil, 'exploreBook')
 end
 
@@ -881,8 +882,20 @@ function M:searchBookMulti(options, on_chunk, on_finish)
 
     local loaded, load_err = pcall(self._ensure_all_sources_loaded, self)
     if not loaded then return fail("加载本地书源失败: " .. tostring(load_err)) end
+    local url_filter
+    if is_tbl(options.book_source_urls) and #options.book_source_urls > 0 then
+        url_filter = {}
+        for _, u in ipairs(options.book_source_urls) do
+            if is_str(u) and u ~= "" then url_filter[u] = true end
+        end
+    end
     local entries = {}
-    for i, entry in ipairs(self.source_manager.sources) do entries[i] = entry end
+    for _, entry in ipairs(self.source_manager.sources) do
+        local src_url = entry.url or (entry.source and entry.source.bookSourceUrl)
+        if not url_filter or (src_url and url_filter[src_url]) then
+            entries[#entries + 1] = entry
+        end
+    end
     if #entries == 0 then return fail("没有启用的书源") end
 
     local TaskQueue = require("Legado.task.v2")

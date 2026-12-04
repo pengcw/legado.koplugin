@@ -11,7 +11,6 @@ local function to_lock_name(target)
 end
 
 function M.isLocked(dbManager, target)
-    if not (dbManager and dbManager.isConnected) then return false end
     local now_time = os.time()
     local sql, params
     if target ~= nil then
@@ -22,7 +21,8 @@ function M.isLocked(dbManager, target)
         params = { now_time }
     end
     local ok, res = pcall(function() return dbManager:execute(sql, params) end)
-    return ok and H.is_tbl(res) and #res > 0
+    if not ok or not H.is_tbl(res) then return true, tostring(res) end
+    return #res > 0
 end
 
 function M.cleanExpired(dbManager)
@@ -39,7 +39,7 @@ function M.cleanAll(dbManager)
 end
 
 function M.setLock(dbManager, targets, is_locked, ttl, owner_id)
-    if not (dbManager and dbManager.isConnected and targets) then return false end
+    if not (dbManager and targets) then return false end
 
     local list
     if H.is_tbl(targets) and targets.book_cache_id and targets.chapters_index ~= nil then
@@ -70,13 +70,15 @@ function M.setLock(dbManager, targets, is_locked, ttl, owner_id)
                 end
             end
         end
+        return true
     end, { enable_savepoint = true })()
 end
 
 function M.withLock(dbManager, target, fn, ttl, owner_id)
     if not H.is_func(fn) then return false, "invalid_function" end
-    if M.isLocked(dbManager, target) then
-        return false, "lock_acquired_failed"
+    local locked, err = M.isLocked(dbManager, target)
+    if locked then
+        return false, err or "lock_acquired_failed"
     end
 
     owner_id = owner_id or string.format("owner_%d_%d", os.time(), math.random(1000, 9999))

@@ -284,7 +284,7 @@ function M:pushStreamTask(task_func, callback, opts)
     local priority = opts.priority
     if opts.insert_at_head then priority = math.max(tonumber(priority) or 0, 1000) end
     local task = self:getChannel():submit(task_func, {
-        engine = "process",
+        engine = Backend:_isLocal() and "process" or "copas",
         priority = priority or 0,
         timeout = opts.timeout or 180,
         retry = opts.retry,
@@ -300,9 +300,18 @@ function M:pushStreamTask(task_func, callback, opts)
     return task
 end
 
+local function cancel_imglist(viewer, reason)
+    local task = viewer._imglist_task
+    viewer._imglist_task = nil
+    if task then pcall(task.cancel, task, reason) end
+end
+
 function M:loadChapter(chapter, start_page)
     if self._is_closed then return end
+    self._chapter_gen = (self._chapter_gen or 0) + 1
+    cancel_imglist(self, "chapter_changed")
 
+    self:_hidePageLoading()
     self:_flushProgress()
 
     local cached_imglist
@@ -350,7 +359,6 @@ function M:loadChapter(chapter, start_page)
     self._prefetch_retry_at = {}
     self._prefetch_blocked_center = nil
     self._chapter_error = nil
-    self._chapter_gen = (self._chapter_gen or 0) + 1
 
     if self._channel then
         pcall(function() self._channel:shutdown("chapter_changed") end)
@@ -372,6 +380,7 @@ function M:loadChapter(chapter, start_page)
     self._image_batch_pages = nil
     self._image_batch_id = nil
     self._image_callbacks = {}
+    self._display_callback = nil
     self._active_fetches = {}
 
     self:clearImageCaches()
@@ -412,11 +421,26 @@ function M:loadChapter(chapter, start_page)
     if cached_imglist then
         on_imglist_ready({ list = cached_imglist })
     else
-        self:pushStreamTask(function()
-            local list, err_msg = Backend:getChapterImgList(chapter)
-            return { list = list, err_msg = err_msg }
-        end, on_imglist_ready, { insert_at_head = true })
+        local finished
+        local task = Backend.async:getChapterImgListResult(chapter):run(function(ok, value)
+            finished = true
+            if self._is_closed or self._chapter_gen ~= cur_gen then return end
+            self._imglist_task = nil
+            if ok then
+                on_imglist_ready(value, nil)
+            else
+                on_imglist_ready(nil, extract_error_str(value))
+            end
+        end)
+        if not finished then self._imglist_task = task end
     end
+end
+
+function M:_dropRaw(page_idx)
+    local entry = self._raw_cache[page_idx]
+    if not entry then return end
+    self._raw_cache[page_idx] = nil
+    self._raw_cache_bytes = self._raw_cache_bytes - entry.size
 end
 
 function M:_trimRawCache()
@@ -435,19 +459,14 @@ function M:_trimRawCache()
         end
         if not farthest_page then break end
 
-        local entry = self._raw_cache[farthest_page]
-        self._raw_cache_bytes = math.max(0, self._raw_cache_bytes - entry.size)
-        self._raw_cache[farthest_page] = nil
+        self:_dropRaw(farthest_page)
     end
 end
 
 function M:_putRaw(page_idx, data)
     if type(data) ~= "string" or #data == 0 then return false end
 
-    local old = self._raw_cache[page_idx]
-    if old then
-        self._raw_cache_bytes = math.max(0, self._raw_cache_bytes - old.size)
-    end
+    self:_dropRaw(page_idx)
 
     local size = #data
     self._raw_cache[page_idx] = { data = data, size = size }
@@ -469,10 +488,13 @@ function M:_trimRenderCache(center)
 end
 
 function M:_decodePage(page_idx, data, size)
-    if type(data) ~= "string" or #data == 0 then return nil end
+    if type(data) ~= "string" or #data == 0 then return nil, "图片解析失败" end
 
     local ok, bb = pcall(RenderImage.renderImageData, RenderImage, data, #data, false)
-    if not ok or not bb then return nil end
+    if not ok or not bb then
+        self:_dropRaw(page_idx)
+        return nil, "图片解析失败"
+    end
 
     local old = self._render_cache[page_idx]
     if old and old.bb and old.bb ~= bb and old.bb ~= self.image and old.bb.free then
@@ -591,14 +613,14 @@ function M:_startImageBatch(page_indexes, callbacks, lane)
             - (lane == "prefetch" and 1 or 0)), #items),
         priority = priority,
         on_item = function(item_idx, success, result)
+            if batch_cancelled or self._is_closed or self._chapter_gen ~= cur_gen then return end
             local page_idx = (result and result.page) or pages[item_idx]
-            if not page_idx or batch_cancelled then return end
+            if not page_idx then return end
             self._active_fetches[page_idx] = nil
-            if self._is_closed or self._chapter_gen ~= cur_gen then return end
 
             local desc = format_desc(self.chapter, page_idx, #self.chapter_imglist)
             local has_callbacks = self:_hasPageCallbacks(page_idx)
-            local needs_render = lane == "urgent" or has_callbacks
+            local needs_render = has_callbacks
             local download_failed = not (success and result.data and #result.data > 0)
             local bb, size, err_msg
 
@@ -609,8 +631,7 @@ function M:_startImageBatch(page_indexes, callbacks, lane)
                     self._prefetch_blocked_center = self.chapter_imglist_cur
                 end
                 if needs_render then
-                    bb = self:_decodePage(page_idx, result.data, size)
-                    if not bb then err_msg = "图片解析失败" end
+                    bb, err_msg = self:_decodePage(page_idx, result.data, size)
                 end
 
                 if not err_msg then
@@ -747,16 +768,35 @@ function M:fetchSingleImage(page_idx, callback)
 
     local raw = self._raw_cache[page_idx]
     if raw then
-        local bb = self:_decodePage(page_idx, raw.data, raw.size)
-        if callback then callback(bb, raw.size, bb and nil or "图片解析失败") end
+        local bb, err = self:_decodePage(page_idx, raw.data, raw.size)
+        if callback then callback(bb, raw.size, err) end
         return
     end
 
     self:_startImageBatch({ page_idx }, { [page_idx] = callback }, "urgent")
 end
 
+function M:_hidePageLoading()
+    local hint = self._page_loading
+    if not hint then return end
+    self._page_loading = nil
+    if hint.cancel then hint.cancel() end
+    if hint.widget then UIManager:close(hint.widget) end
+end
+
 function M:showPage(page_idx)
     if self._is_closed or not self.chapter_imglist then return end
+    self:_hidePageLoading()
+    local waiting = self._image_callbacks and self._image_callbacks[self.chapter_imglist_cur]
+    if waiting and self._display_callback then
+        for i, cb in ipairs(waiting) do
+            if cb == self._display_callback then
+                table.remove(waiting, i)
+                break
+            end
+        end
+    end
+    self._display_callback = nil
     self.chapter_imglist_cur = page_idx
     local total_p = #self.chapter_imglist
     local desc = format_desc(self.chapter, page_idx, total_p)
@@ -780,7 +820,10 @@ function M:showPage(page_idx)
     end
 
     Probe.start("Stream", "流式图片请求", desc, tostring(self.chapter_imglist[page_idx]))
-    self:fetchSingleImage(page_idx, function(bb, size, err)
+    local function display(bb, size, err)
+        if self._display_callback ~= display then return end
+        self._display_callback = nil
+        self:_hidePageLoading()
         if self._is_closed or self.chapter_imglist_cur ~= page_idx then return end
 
         if bb then
@@ -797,7 +840,21 @@ function M:showPage(page_idx)
             self._failed_pages[page_idx] = extract_error_str(err or "图片加载失败")
             self:update()
         end
-    end)
+    end
+    self._display_callback = display
+    self:fetchSingleImage(page_idx, display)
+    if self._display_callback == display and self._first_image_ready then
+        local hint = {}
+        self._page_loading = hint
+        hint.cancel = TaskQueueV2.delay(1.5, function()
+            if self._page_loading ~= hint then return end
+            hint.cancel = nil
+            hint.widget = require("ui/widget/notification"):new{
+                text = string.format("正在加载第 %d 页…", page_idx), timeout = false,
+            }
+            UIManager:show(hint.widget)
+        end)
+    end
 end
 
 function M:prefetchWindow(center_idx)
@@ -1125,8 +1182,10 @@ end
 
 function M:onClose()
     if self._is_closed then return end
+    self:_hidePageLoading()
     self:_flushProgress()
     self._is_closed = true
+    cancel_imglist(self, "viewer_closed")
     if self._channel then
         pcall(function() self._channel:shutdown("viewer_closed") end)
         if self._channel_name then
@@ -1159,6 +1218,7 @@ function M:onClose()
     self._image_batch_pages = nil
     self._image_batch_id = nil
     self._image_callbacks = {}
+    self._display_callback = nil
     self:clearImageCaches()
     Probe.done("Stream", "退出流式漫画", format_desc(self.chapter, self.chapter_imglist_cur, self.chapter_imglist and #self.chapter_imglist))
     ImageViewer.onClose(self)

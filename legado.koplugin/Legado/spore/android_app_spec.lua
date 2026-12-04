@@ -7,13 +7,20 @@ return {
             path = "/getChapterList",
             method = "GET",
             required_params = {"url"},
-            optional_params = {"v", "refresh","bookSource","bookSourceUrl"},
+            optional_params = {"v"},
+            expected_status = {200}
+        },
+        refreshToc = {
+            path = "/refreshToc",
+            method = "GET",
+            required_params = {"url"},
+            optional_params = {"v"},
             expected_status = {200}
         },
         getBookshelf = {
             path = "/getBookshelf",
             method = "GET",
-            required_params = {"v", "refresh"},
+            optional_params = {"v", "refresh"},
             expected_status = {200}
         },
         getBookSources = {
@@ -39,19 +46,20 @@ return {
         saveBookProgress = {
             path = "/saveBookProgress",
             method = "POST",
-            required_params = {"name", "author", "durChapterPos", "durChapterIndex", "durChapterTime",
-                               "durChapterTitle", "index", "url"},
+            required_params = {"name", "url"},
+            optional_params = {"v", "author", "durChapterPos", "durChapterIndex", "durChapterTime",
+                               "durChapterTitle", "index"},
             payload = {"name", "author", "durChapterPos", "durChapterIndex", "durChapterTime", "durChapterTitle",
                        "index", "url"},
-            optional_params = {"v"},
             expected_status = {200}
         },
         saveBook = {
             path = "/saveBook",
             method = "POST",
-            required_params = {"name", "author", "bookUrl", "origin", "originName", "originOrder"},
-            optional_params = {"v", "durChapterIndex", "durChapterPos", "durChapterTime", "durChapterTitle",
-                               "wordCount", "intro", "totalChapterNum", "kind", "type"},
+            required_params = {"bookUrl", "origin"},
+            optional_params = {"v", "name", "author", "originName", "originOrder", "durChapterIndex", "durChapterPos",
+                               "durChapterTime", "durChapterTitle", "wordCount", "intro", "totalChapterNum", "kind",
+                               "type"},
             payload = {"name", "author", "bookUrl", "origin", "originName", "originOrder", "durChapterIndex",
                        "durChapterPos", "durChapterTime", "durChapterTitle", "wordCount", "intro", "totalChapterNum",
                        "kind", "type"},
@@ -61,32 +69,19 @@ return {
         deleteBook = {
             path = "/deleteBook",
             method = "POST",
-            required_params = {"name", "author", "bookUrl", "origin", "originName", "originOrder"},
-            optional_params = {"v", "durChapterIndex", "durChapterPos", "durChapterTime", "durChapterTitle",
-                               "wordCount", "intro", "totalChapterNum", "kind", "type"},
+            required_params = {"bookUrl", "origin"},
+            optional_params = {"v", "name", "author", "originName", "originOrder", "durChapterIndex", "durChapterPos",
+                               "durChapterTime", "durChapterTitle", "wordCount", "intro", "totalChapterNum", "kind",
+                               "type"},
             payload = {"name", "author", "bookUrl", "origin", "originName", "originOrder", "durChapterIndex",
                        "durChapterPos", "durChapterTime", "durChapterTitle", "wordCount", "intro", "totalChapterNum",
                        "kind", "type"},
             unattended_params = true,
             expected_status = {200}
         },
-        getTxtTocRules = {
-            path = "/getTxtTocRules",
-            method = "GET",
-            required_params = {"v"},
-            expected_status = {200}
-        },
-        getReplaceRules ={
+        getReplaceRules = {
             path = "/getReplaceRules",
             method = "GET",
-            required_params = {"v"},
-            expected_status = {200}
-        },
-        refreshToc = {
-            path = "/refreshToc",
-            method = "POST",
-            required_params = {"url"},
-            payload = {"url"},
             optional_params = {"v"},
             expected_status = {200}
         },

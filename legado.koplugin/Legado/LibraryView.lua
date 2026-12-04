@@ -124,7 +124,7 @@ function LibraryView:addBkShortcut(bookinfo, always_add)
         if bookinfo.coverUrl and not Backend:get_default_cover_cache(bookinfo.cache_id) and NetworkMgr:isConnected() then
             Backend:launchProcess(function()
                 return Backend:download_cover_img(bookinfo.cache_id, bookinfo.coverUrl)
-            end)
+            end, nil, nil, true)
         end
         local _, filename = util.splitFilePathName(path)
         return path, filename
@@ -144,7 +144,7 @@ end
 
 function LibraryView:refreshLocalModeView()
     if not self.book_shelf then return end
-    self.book_shelf:refreshItems(true)
+    self.book_shelf:refreshItems()
 end
 
 function LibraryView:enableLocalMode()
@@ -180,9 +180,10 @@ function LibraryView:enableLocalMode()
         Backend:closeDbManager()
         TaskProg.loading({
             text = "首次启用正在准备本地书源...",
+            key = "sync_local_mode_data:" .. tostring(shelf_id or ""),
             dismissable = true,
-            runnable = function()
-                local ok, err_msg, synced = Backend:syncLocalModeData(shelf_id)
+            runnable = function(ctx)
+                local ok, err_msg, synced = Backend:syncLocalModeData(shelf_id, ctx)
                 if not ok then return false, err_msg end
                 return { synced = synced == true, message = err_msg }
             end,
@@ -229,15 +230,15 @@ function LibraryView:enableLocalMode()
     local Update = require("Legado/Update")
     return Update:ensureEngineLibrary(
         activate_local_mode,
-        function(err_msg)
-            if err_msg == "已取消安装" then return end
+        function(err_msg, shown_in_progress)
+            if shown_in_progress or err_msg == "已取消安装" then return end
             local message = Error.extract_message(err_msg or "未知错误")
             Probe.fail("Update", "启用本地解析", "", nil, message)
             MessageBox:error(Error.format_failure("扩展安装失败，请重试", message))
         end,
         false,
         {
-            confirm_text = "开启后可脱离服务端, 目前处于测试阶段，兼容大部分书源。下载扩展后将自动启用，是否安装？",
+            confirm_text = "开启后可脱离服务端, 目前处于测试阶段，兼容大部分书源。是否安装？",
         }
     )
 end
@@ -278,7 +279,6 @@ function LibraryView:openMenu(dimen)
             require("Legado/WebConfigDialog"):openWebConfigManager(function()
                 self:invalidateBookShelf()
                 self:fetchAndShow()
-                self:onRefreshLibrary()
             end)
         end,
         align = "center",
@@ -339,7 +339,7 @@ function LibraryView:openMenu(dimen)
                             else
                                 MessageBox:error('操作失败', '未知错误')
                             end
-                        end)
+                        end, { async = true })
                     end
                 end, { ok_text = "确定", cancel_text = "取消" })
             end,
@@ -358,9 +358,11 @@ function LibraryView:openMenu(dimen)
 end
 
 function LibraryView:openSearchBooksDialog(def_search_input)
-    require("Legado/BookSourceResults"):searchBookDialog(function()
-        self:onRefreshLibrary()
-    end, def_search_input)
+    local refresh = function() self:onRefreshLibrary() end
+    require("Legado/SearchExplore").open(refresh, def_search_input and {
+        open_search = true,
+        search_input = def_search_input,
+    } or nil)
 end
 
 function LibraryView:openLegadoFolder(path, focused_file, selected_files, done_callback)
